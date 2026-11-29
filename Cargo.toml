@@ -1,0 +1,22 @@
+[package]
+name = "corner-lamp"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+
+[dependencies]
+bytemuck = { version = "1.25", features = ["derive", "min_const_generics"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+eframe = { version = "0.36", default-features = false, features = ["default_fonts", "wgpu_no_default_features"] }
+png = "0.18"
+pollster = "1"
+wgpu = { version = "30.0", default-features = false, features = ["std", "wgsl", "metal", "dx12"] }
+winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.9"
+libc = "0.2"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }

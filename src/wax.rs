@@ -1,0 +1,1204 @@
+//! Reduced-order two-reservoir convection. A parcel owns wax from the moment
+//! it draws from a reservoir until it deposits it. The optical field is not
+//! the solver: surface tension, drag and heat are represented by a few modes.
+use crate::flow::{COUNT, Flow, PARCELS, SATELLITE_START, SATELLITES};
+
+const DT: f64 = 1.0 / 120.0;
+const HEIGHT: f64 = 8.0;
+const WIDTH: f64 = 2.13125;
+const MIN_POOL: f64 = 0.34;
+const DIRECTIONS: [f64; 2] = [1.0, -1.0];
+const NECK_ROOT: f64 = 0.24;
+const NECK_SHARE: f64 = 0.38;
+const RECOIL_TIME: f64 = 0.62;
+
+#[derive(Clone, Copy, Default)]
+struct Spring {
+    displacement: f64,
+    velocity: f64,
+}
+
+impl Spring {
+    fn step(&mut self, equilibrium: f64) {
+        // Underdamped quadrupole: viscous drag dissipates the shape oscillation.
+        self.velocity += (19.0 * (equilibrium - self.displacement) - 2.8 * self.velocity) * DT;
+        self.displacement += self.velocity * DT;
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Pool {
+    area: f64,
+    readiness: f64,
+    ripple: Spring,
+    x: f64,
+    launches: usize,
+}
+
+impl Pool {
+    fn resting_lip(self) -> f64 {
+        0.18 + 0.24 * self.area.sqrt()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum Phase {
+    #[default]
+    Empty,
+    Bud,
+    Free,
+    Dock,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Docking {
+    progress: f64,
+    duration: f64,
+    area: f64,
+    y: f64,
+    vy: f64,
+    extents: [f64; 2],
+}
+
+#[derive(Clone, Copy, Default)]
+struct Parcel {
+    phase: Phase,
+    area: f64,
+    target: f64,
+    draw_pace: f64,
+    draw_reach: f64,
+    x: f64,
+    y: f64,
+    vx: f64,
+    vy: f64,
+    heat: f64,
+    adhesion: f64,
+    release: f64,
+    strain: Spring,
+    neck_area: f64,
+    recoil: f64,
+    neck_root_x: f64,
+    side: f64,
+    taper: f64,
+    waist: f64,
+    dock: Docking,
+}
+
+impl Parcel {
+    fn extents(self) -> [f64; 2] {
+        if self.phase == Phase::Dock {
+            // Draw the nose into the lip separately. Resizing both axes by
+            // the same amount preserves the approaching body's plump shape.
+            let remaining = (self.area / self.dock.area).sqrt();
+            return self.dock.extents.map(|extent| extent * remaining);
+        }
+        let radius = (self.area - self.neck_area).max(0.0).sqrt();
+        let strain = if self.phase == Phase::Bud || self.recoil > 0.0 && self.release > 0.035 {
+            self.strain.displacement.clamp(-0.15, 0.13)
+        } else {
+            self.strain.displacement.clamp(-0.68, 0.70)
+        };
+        let elongation = strain.exp();
+        [radius / elongation, radius * elongation]
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Satellite {
+    area: f64,
+    end: usize,
+    x: f64,
+    y: f64,
+    vx: f64,
+    vy: f64,
+    lane: f64,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Ejecta([Satellite; SATELLITES]);
+
+impl Ejecta {
+    fn launch(
+        &mut self,
+        end: usize,
+        [x, y]: [f64; 2],
+        side: f64,
+        outward: f64,
+        impulse: f64,
+        available: f64,
+    ) -> f64 {
+        if impulse < 0.48 || available < 0.014 {
+            return 0.0;
+        }
+        let Some(slot) = self.0.iter_mut().find(|s| s.area == 0.0) else {
+            return 0.0;
+        };
+        let strength = ease(0.48, 1.4, impulse);
+        let area = (0.014 + 0.026 * strength).min(available);
+        *slot = Satellite {
+            area,
+            end,
+            x,
+            y,
+            vx: side * (0.98 + 1.04 * strength),
+            vy: DIRECTIONS[end] * outward * (1.0 + 0.29 * strength),
+            lane: (x + side * 0.26).clamp(-0.68, 0.68),
+        };
+        area
+    }
+
+    fn step(&mut self, pool: &mut [Pool; 2]) {
+        for s in self.0.iter_mut().filter(|s| s.area > 0.0) {
+            let sign = DIRECTIONS[s.end];
+            s.vx += (3.5 * (s.lane - s.x) - 2.7 * s.vx) * DT;
+            s.vy += (-1.72 * sign - 1.28 * s.vy) * DT;
+            s.x += s.vx * DT;
+            s.y += s.vy * DT;
+            // Keep the entire droplet alive until it passes behind the rim,
+            // even on a compact canvas where end positions compress.
+            if sign * (s.y - from_end(s.end, 0.0)) < -1.85 * s.area.sqrt() - 0.07 {
+                pool[s.end].area += s.area;
+                *s = Satellite::default();
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Tank {
+    pool: [Pool; 2],
+    parcel: [Parcel; PARCELS],
+    side: f64,
+    ejecta: Ejecta,
+    pressed: [[bool; PARCELS]; PARCELS],
+}
+
+impl Default for Tank {
+    fn default() -> Self {
+        Self {
+            pool: [
+                Pool {
+                    area: 1.47,
+                    readiness: 0.63,
+                    ripple: Spring::default(),
+                    x: -0.19,
+                    launches: 0,
+                },
+                Pool {
+                    area: 1.43,
+                    readiness: 0.16,
+                    ripple: Spring::default(),
+                    x: 0.14,
+                    launches: 0,
+                },
+            ],
+            parcel: [Parcel::default(); PARCELS],
+            side: -1.0,
+            ejecta: Ejecta::default(),
+            pressed: [[false; PARCELS]; PARCELS],
+        }
+    }
+}
+
+fn from_end(index: usize, distance: f64) -> f64 {
+    if index == 0 {
+        distance
+    } else {
+        HEIGHT - distance
+    }
+}
+
+fn ease(start: f64, end: f64, value: f64) -> f64 {
+    let t = ((value - start) / (end - start)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+impl Tank {
+    fn launch(&mut self, i: usize) {
+        let [main, trailing] = [self.parcel[i], self.parcel[i + 2]];
+        // At most one drawing neck per reservoir. The smaller bud can draw
+        // only after the leading parcel clears the mouth and frees that neck.
+        if main.phase == Phase::Bud || trailing.phase == Phase::Bud {
+            return;
+        }
+        let source = &mut self.pool[i];
+        let direction = DIRECTIONS[i];
+        let available = source.area - MIN_POOL - 1e-7;
+        let follower = main.phase != Phase::Empty;
+        // One stable adhesion value for the whole draw and release. The two
+        // ends have staggered cycles, so they don't thin and snap in unison.
+        let cycle = source.launches + i;
+        let adhesion: f64 = if follower {
+            [0.07, 0.55, 0.37, 0.69, 0.48][cycle % 5]
+        } else if source.launches == 0 {
+            0.41
+        } else {
+            [0.39, 0.89, 0.21, 0.92, 0.25, 0.64][cycle % 6]
+        };
+        let target = if follower {
+            // Periodically let returned wax collect into one large lobe,
+            // rather than spending the reserve on a second small bud.
+            let gathering = source.launches > 1 && (source.launches + i) % 4 == 3;
+            if trailing.phase != Phase::Empty
+                || main.neck_area > 0.0
+                || direction * (main.y - from_end(i, 2.02)) < main.extents()[1] * 0.35
+                || source.readiness < 0.49
+                || gathering
+            {
+                return;
+            }
+            let target = (available * 0.74).min([0.19, 0.35, 0.25, 0.42][cycle % 4]);
+            if target < 0.14 {
+                return;
+            }
+            target
+        } else {
+            let readiness = if source.launches == 0 { 0.72 } else { 0.60 };
+            if available < 0.34 || source.readiness < readiness {
+                return;
+            }
+            let caps = [0.90, 0.56, 0.97, 0.70];
+            let cap = if source.launches == 0 {
+                [0.5723, 0.5244][i]
+            } else {
+                caps[(source.launches - 1 + i) % caps.len()] + 0.24 * (adhesion - 0.56).max(0.0)
+                    - 0.22 * (0.55 - adhesion).max(0.0)
+            };
+            available.min(cap)
+        };
+        if !follower && i == 0 {
+            self.side = -self.side;
+        }
+        let side = if follower {
+            -main.side
+        } else {
+            self.side * direction
+        };
+        let slot = i + if follower { 2 } else { 0 };
+        self.parcel[slot] = Parcel {
+            phase: Phase::Bud,
+            target,
+            draw_pace: if follower {
+                [1.10, 0.68, 0.87, 0.72][cycle % 4]
+            } else if source.launches == 0 {
+                1.0
+            } else {
+                [1.10, 0.76, 1.19, 0.83, 1.02, 0.89][(cycle - 1) % 6]
+            },
+            draw_reach: if follower {
+                [1.10, 1.88, 1.54, 2.06][cycle % 4]
+            } else {
+                1.55 + 0.35 * (target - 0.58).max(0.0)
+            },
+            x: source.x * 0.35 + side * if follower { 0.38 } else { 0.24 },
+            y: from_end(i, 0.24),
+            heat: 1.0,
+            adhesion,
+            side,
+            taper: 0.08,
+            waist: 0.03,
+            ..Parcel::default()
+        };
+        if !follower {
+            source.launches += 1;
+        }
+        source.readiness = if follower { 0.28 } else { 0.19 };
+    }
+
+    fn step(&mut self) {
+        self.interact();
+        for i in 0..self.pool.len() {
+            let thermal_rate = [0.38, 0.26][i];
+            let source = &mut self.pool[i];
+            source.readiness += (1.0 - source.readiness) * thermal_rate * DT;
+            source.ripple.step(0.0);
+            source.x *= 1.0 - 0.56 * DT;
+        }
+        // Make new admissions before retirement; a slot is empty for at
+        // least one publication boundary before another lobe owns it.
+        for i in 0..self.pool.len() {
+            self.launch(i);
+        }
+        let mut reserved = [0.0; 2];
+        for (slot, p) in self
+            .parcel
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.phase == Phase::Bud)
+        {
+            reserved[slot % 2] += p.target - p.area;
+        }
+        for (slot, p) in self.parcel.iter_mut().enumerate() {
+            let i = slot % 2;
+            let direction = DIRECTIONS[i];
+            let receiver = 1 - i;
+            let follower = slot >= 2;
+            let [taper, waist] = match p.phase {
+                Phase::Bud => [0.08, 0.03],
+                Phase::Free => [0.10, 0.04],
+                _ => [-0.11, 0.025],
+            };
+            p.taper += (taper - p.taper) * 5.5 * DT;
+            p.waist += (waist - p.waist) * 5.5 * DT;
+            match p.phase {
+                Phase::Empty => {}
+                Phase::Bud => {
+                    // Pressure supplies the swelling lobe. As its extension
+                    // increases, the capillary tether thins until it breaks.
+                    let source = &mut self.pool[i];
+                    let rate = if follower {
+                        0.128
+                    } else {
+                        [0.154_f64, 0.165][i].max(p.target / 4.55)
+                    } * (1.15 - 0.32 * p.adhesion)
+                        * p.draw_pace;
+                    let mass = (DT * rate).min(p.target - p.area);
+                    p.area += mass;
+                    source.area -= mass;
+                    let fill = p.area / p.target;
+                    let stretch = p.draw_reach + 1.42 * (p.adhesion - 0.41);
+                    // The parcel owns both the head and the neck. Late in
+                    // the draw, wax moves from the head into the extension.
+                    p.neck_area = p.area * NECK_SHARE * fill.powi(5);
+                    p.neck_root_x = source.x * 0.68 + p.side * 0.22;
+                    let travel = if follower {
+                        fill.powf(1.45)
+                    } else {
+                        fill * fill
+                    };
+                    let goal = from_end(i, NECK_ROOT + stretch * travel);
+                    let extension = direction * (p.y - from_end(i, NECK_ROOT));
+                    let tension = p.neck_area / p.target * extension.max(0.0) * 0.72;
+                    p.vy += (20.0 * (goal - p.y) - 7.2 * p.vy - direction * tension) * DT;
+                    p.y += p.vy * DT;
+                    p.strain.step(0.095 * fill * fill);
+                    if fill >= 1.0 {
+                        p.phase = Phase::Free;
+                        p.release = 1.0;
+                        source.ripple.velocity -= 0.54;
+                        let recoil =
+                            p.area.sqrt() * (1.05 + 0.36 * (p.adhesion - 0.41) + 0.18 * tension);
+                        if !follower && p.area > 0.48 {
+                            if p.adhesion >= 0.60 {
+                                // A sticky split sometimes leaves a bead on the
+                                // back of the snapped tail. It falls toward the
+                                // source while the larger head keeps moving out.
+                                let [rx, ry] = p.extents();
+                                let y = p.y - direction * (ry + 0.20);
+                                let area = self.ejecta.launch(
+                                    i,
+                                    [p.x - p.side * rx * 0.52, y],
+                                    -p.side,
+                                    -0.65,
+                                    recoil,
+                                    (p.neck_area * 0.19).min(0.04),
+                                );
+                                p.area -= area;
+                                p.neck_area -= area;
+                            } else {
+                                source.area -= self.ejecta.launch(
+                                    i,
+                                    [source.x - p.side * 0.29, from_end(i, 0.13)],
+                                    -p.side,
+                                    2.32,
+                                    recoil,
+                                    (source.area - MIN_POOL - 1e-7).min(0.040),
+                                );
+                            }
+                        }
+                    }
+                }
+                Phase::Free => {
+                    if p.neck_area > 0.0 {
+                        let previous = p.neck_area;
+                        let before = 1.0 - ease(0.0, 1.0, p.recoil);
+                        p.recoil = (p.recoil + DT / RECOIL_TIME).min(1.0);
+                        let retained = 1.0 - ease(0.0, 1.0, p.recoil);
+                        p.neck_area = if retained > 0.0 {
+                            previous * (retained / before)
+                        } else {
+                            0.0
+                        };
+                        let returned = (previous - p.neck_area) / p.target;
+                        // The tail pays out its pull as it catches the head.
+                        // This gives the head both a forward kick and a spring wobble.
+                        p.vy += direction * 0.55 * returned;
+                        p.strain.velocity -= 1.75 * returned;
+                    }
+                    p.heat += (0.46 - p.heat) * 0.112 * DT;
+                    // Larger bodies relax toward a lower cruising speed, but
+                    // retain their momentum longer. The neck unloads over a
+                    // few fixed steps instead of teleporting the detached wax.
+                    let heft = ((p.area - 0.17) / 0.62).clamp(0.0, 1.0);
+                    let cruise = (0.49 + 0.55 * (1.0 - heft).powi(3)) * (1.0 - 0.23 * p.adhesion);
+                    let response = 1.85 - 0.91 * heft;
+                    let thermal = 0.70 + 0.30 * p.heat;
+                    let kick = (0.13 + 1.28 * (1.0 - heft).powi(2) * (1.0 - 0.80 * p.adhesion))
+                        * p.release;
+                    p.vy +=
+                        ((direction * cruise * thermal - p.vy) * response + direction * kick) * DT;
+                    p.release *= 1.0 - 2.85 * DT;
+                    let lane = if follower { 0.48 } else { 0.28 };
+                    p.vx += ((p.side * lane - p.x) * 1.24 - 1.28 * p.vx) * DT;
+                    p.x += p.vx * DT;
+                    p.y += p.vy * DT;
+                    p.strain.step(0.11 * p.vy.abs());
+                    // Catch the leading tip before contact. Wax is still owned
+                    // by the parcel until it has stretched into the receiver.
+                    let reach = 0.14 + 0.15 * p.area.min(1.0);
+                    let lip = self.pool[receiver].resting_lip();
+                    let extents = p.extents();
+                    if p.neck_area == 0.0
+                        && direction * (p.y - from_end(receiver, lip)) >= -extents[1] - reach
+                    {
+                        p.dock = Docking {
+                            progress: 0.0,
+                            duration: 1.65 + 1.36 * p.area.sqrt(),
+                            area: p.area,
+                            y: p.y,
+                            vy: p.vy,
+                            extents,
+                        };
+                        p.phase = Phase::Dock;
+                    }
+                }
+                Phase::Dock => {
+                    let pool = &mut self.pool[receiver];
+                    let dock = &mut p.dock;
+                    let previous = dock.progress;
+                    dock.progress = (dock.progress + DT / dock.duration).min(1.0);
+                    let u = dock.progress;
+                    // Carry incoming velocity into a monotone cubic pull.
+                    // Limit the tangent so even a fast drop cannot overshoot
+                    // and travel away from the receiver at the end.
+                    let goal = from_end(receiver, -0.34);
+                    let travel = goal - dock.y;
+                    let entry = (dock.vy * dock.duration / travel).clamp(0.0, 3.0);
+                    let y = dock.y + travel * (ease(0.0, 1.0, u) + entry * u * (1.0 - u).powi(2));
+                    p.vy = (y - p.y) / DT;
+                    p.y = y;
+                    let grip = ease(0.0, 0.27, u);
+                    p.vx += (3.8 * grip * (pool.x - p.x) - (1.24 + grip * 3.4) * p.vx) * DT;
+                    p.x += p.vx * DT;
+                    let remaining = dock.area * (1.0 - ease(0.23, 0.92, u));
+                    let mass = p.area - remaining;
+                    p.area = remaining;
+                    pool.area += mass;
+                    // Distribute the impact over the contact, not the first
+                    // approach tick. After the pulse the lip rebounds freely.
+                    let impact = ease(0.24, 0.43, u) - ease(0.24, 0.43, previous);
+                    pool.ripple.velocity += p.vy.abs() * (dock.area * impact * 2.45 + mass * 0.9);
+                    pool.x += (p.x - pool.x) * mass * 0.72;
+                    if previous < 0.43 && u >= 0.43 && dock.area > 0.46 {
+                        let side = if p.x >= pool.x { -1.0 } else { 1.0 };
+                        pool.area -= self.ejecta.launch(
+                            receiver,
+                            [pool.x + side * 0.29, from_end(receiver, 0.13)],
+                            side,
+                            2.48,
+                            dock.area * p.vy.abs() * 1.35,
+                            pool.area - MIN_POOL - reserved[receiver] - 1e-7,
+                        );
+                    }
+                    if remaining == 0.0 {
+                        *p = Parcel::default();
+                    }
+                }
+            }
+        }
+        self.ejecta.step(&mut self.pool);
+    }
+
+    fn interact(&mut self) -> f64 {
+        let mut deepest = 0.0_f64;
+        for slot in 1..PARCELS {
+            let (left, right) = self.parcel.split_at_mut(slot);
+            let b = &mut right[0];
+            for (index, a) in left.iter_mut().enumerate() {
+                let closing = (b.vy - a.vy) * (a.y - b.y).signum();
+                let overlap = Self::squeeze(a, b);
+                deepest = deepest.max(overlap);
+                if overlap <= 0.05 {
+                    self.pressed[index][slot] = false;
+                } else if overlap > 0.30
+                    && closing > 0.91
+                    && a.area.min(b.area) > 0.34
+                    && !self.pressed[index][slot]
+                {
+                    // Charge the strongest part of a single squeeze, not
+                    // each successive frame of the same encounter.
+                    self.pressed[index][slot] = true;
+                    let parent = if a.area > b.area { &mut *a } else { &mut *b };
+                    let end = usize::from(parent.y > HEIGHT * 0.5);
+                    let side = if parent.x > 0.13 {
+                        -1.0
+                    } else if parent.x < -0.13 {
+                        1.0
+                    } else {
+                        parent.side
+                    };
+                    let [rx, ry] = parent.extents();
+                    parent.area -= self.ejecta.launch(
+                        end,
+                        [
+                            parent.x + side * rx * 0.52,
+                            parent.y - DIRECTIONS[end] * ry * 0.28,
+                        ],
+                        side,
+                        -0.46,
+                        closing * overlap * 1.45,
+                        0.045 * parent.area,
+                    );
+                }
+            }
+        }
+        deepest
+    }
+
+    fn squeeze(a: &mut Parcel, b: &mut Parcel) -> f64 {
+        if a.phase != Phase::Free || b.phase != Phase::Free {
+            return 0.0;
+        }
+        let [ax, ay] = a.extents();
+        let [bx, by] = b.extents();
+        let offset_y = (b.y - a.y) / (ay + by);
+        let offset_x = (a.x - b.x) / (ax + bx);
+        let overlap = (1.0 - offset_y * offset_y - offset_x * offset_x).max(0.0);
+        if overlap == 0.0 {
+            return 0.0;
+        }
+        // The squeezed carrier liquid pushes the two bulbs sideways. Equal
+        // and opposite impulses exchange momentum; both silhouettes yield.
+        let side = if offset_x.abs() < 0.03 {
+            a.side
+        } else {
+            offset_x.signum()
+        };
+        // Smaller drops yield without being flung away by large lobes.
+        let weight = (a.area.min(b.area) / 0.45).min(1.0);
+        let impulse = 1.95 * overlap * DT * weight;
+        a.vx += side * impulse / a.area;
+        b.vx -= side * impulse / b.area;
+        let squeeze = (a.vy - b.vy) * overlap * DT * 0.39 * weight;
+        a.vy -= squeeze / a.area;
+        b.vy += squeeze / b.area;
+        a.strain.velocity += 4.0 * overlap * DT;
+        b.strain.velocity += 3.2 * overlap * DT;
+        overlap
+    }
+
+    fn shapes(self, width: f64, height: f64) -> [Flow; COUNT] {
+        // Keep the profile's units independent of DPI. Shorter screens lose
+        // travel room before they lose shape size; the two ends stay seated.
+        let edge = (height * 0.36).min(1.65);
+        let map_y = |y: f64| match y {
+            y if y < 1.65 => y * edge / 1.65,
+            y if y > HEIGHT - 1.65 => height - (HEIGHT - y) * edge / 1.65,
+            y => edge + (y - 1.65) * (height - edge * 2.0) / (HEIGHT - 3.30),
+        };
+        let map_x = |x: f64| x * (width / WIDTH).min(1.0);
+        // Compact previews need enough liquid around a free bulb to show motion.
+        // Above this small-window limit, object size is independent of the crop.
+        let fit = (width / 1.42).min(height / 3.0).min(1.0);
+        let mut flows = [Flow::default(); COUNT];
+        for i in 0..2 {
+            let pool = self.pool[i];
+            let sign = DIRECTIONS[i];
+            let stretch = pool.ripple.displacement.clamp(-0.37, 0.37).exp();
+            let rest_rx = (pool.area * [2.64, 2.23][i]).sqrt();
+            let rest_ry = pool.area / rest_rx * [1.55, 1.73][i];
+            flows[i] = shape(
+                map_x(pool.x),
+                map_y(from_end(i, pool.resting_lip())) - sign * rest_ry * fit,
+                rest_rx * stretch * fit,
+                rest_ry / stretch * fit,
+                [pool.x * 0.17, -pool.x * 0.19, sign * 0.11, 0.0],
+            );
+        }
+        for (slot, p) in self.parcel.into_iter().enumerate() {
+            let i = slot % 2;
+            let sign = DIRECTIONS[i];
+            if p.phase == Phase::Empty {
+                continue;
+            }
+            let [rx, ry] = p.extents();
+            let limit = width * 0.47;
+            let x = map_x(p.x).clamp(-limit, limit);
+            let y = map_y(p.y);
+            flows[2 + slot] = shape(
+                x,
+                y,
+                rx * fit,
+                ry * fit,
+                [
+                    (p.vx * 0.29 + p.side * 0.10) * sign,
+                    p.vx * -0.19,
+                    p.taper * sign,
+                    p.waist,
+                ],
+            );
+            if p.neck_area > 0.0 {
+                let root = map_y(from_end(i, NECK_ROOT)) - sign * (1.0 - fit) * 0.12;
+                let anchor = map_x(p.neck_root_x);
+                let to_head = 1.0 - (1.0 - p.recoil).powi(3);
+                let root = root + (y - root) * to_head;
+                let anchor = anchor + (x - anchor) * to_head;
+                let length = (y - root).abs();
+                let radius = (p.neck_area * fit / (0.68 * length + 0.29 * fit)).min(rx * 0.53);
+                flows[2 + PARCELS + slot] = tether(
+                    [anchor, root],
+                    [x, y],
+                    radius * fit,
+                    fit,
+                    [-0.14 * p.side, 0.28 * sign, 0.23],
+                );
+            } else if p.phase == Phase::Dock {
+                let receiver = 1 - i;
+                let pool = self.pool[receiver];
+                let u = p.dock.progress;
+                let root = map_y(from_end(receiver, 0.10));
+                let anchor = map_x(pool.x);
+                let radius = (0.085 + 0.17 * p.dock.area.sqrt())
+                    * ease(0.02, 0.32, u)
+                    * (p.area / p.dock.area).sqrt()
+                    * ease(0.05 * fit, 0.42 * fit, (root - y) * sign);
+                flows[2 + PARCELS + slot] = tether(
+                    [anchor, root],
+                    [x, y],
+                    radius * fit,
+                    fit,
+                    [0.06 * p.side, 0.22 * sign, 0.26],
+                );
+            }
+        }
+        for (slot, drop) in self
+            .ejecta
+            .0
+            .into_iter()
+            .enumerate()
+            .filter(|(_, s)| s.area > 0.0)
+        {
+            let radius = drop.area.sqrt() * fit;
+            let stretch = (1.0 + 0.13 * drop.vy.abs()).min(1.28);
+            flows[SATELLITE_START + slot] = shape(
+                map_x(drop.x),
+                map_y(drop.y),
+                radius / stretch,
+                radius * stretch,
+                [drop.vx * 0.18, 0.0, -0.11 * drop.vy.clamp(-1.0, 1.0), 0.0],
+            );
+        }
+        flows
+    }
+}
+
+fn tether(
+    [ax, ay]: [f64; 2],
+    [bx, by]: [f64; 2],
+    rx: f64,
+    fit: f64,
+    [crook, flare, waist]: [f64; 3],
+) -> Flow {
+    let dy = (by - ay) * 0.5;
+    let ry = dy.abs() + 0.16 * fit;
+    // Store the lean in world units in these slots. The two bearings stay
+    // aligned even when the neck thins or the receiver pulls sideways.
+    let offset = (bx - ax) * 0.5 * dy.signum() * ry / dy.abs().max(0.18 * fit);
+    shape(
+        (ax + bx) * 0.5,
+        (ay + by) * 0.5,
+        rx,
+        ry,
+        [offset, crook, flare, waist],
+    )
+}
+
+fn shape(x: f64, y: f64, rx: f64, ry: f64, contour: [f64; 4]) -> Flow {
+    Flow {
+        bounds: [x, y, rx, ry].map(|v| v as f32),
+        contour: contour.map(|v| v as f32),
+    }
+}
+
+/// Fixed step state is retained by the live renderer. Deterministic headless
+/// renders can seek from the same seed, independent of frame pacing or DPI.
+#[derive(Default)]
+pub struct Timeline {
+    tick: u64,
+    tank: Tank,
+}
+
+impl Timeline {
+    pub fn sample(&mut self, seconds: f64, width: f64, height: f64) -> [Flow; COUNT] {
+        let time = seconds.max(0.0) / DT;
+        let tick = time.floor() as u64;
+        if tick < self.tick {
+            *self = Self::default();
+        }
+        while self.tick < tick {
+            self.tank.step();
+            self.tick += 1;
+        }
+        let first = self.tank.shapes(width, height);
+        let alpha = time.fract() as f32;
+        if alpha < 1e-5 {
+            return first;
+        }
+        let mut next = self.tank;
+        next.step();
+        let next = next.shapes(width, height);
+        std::array::from_fn(|i| {
+            let [mut a, mut b] = [first[i], next[i]];
+            // Spatially place a new/retired zero-area body at its last/next
+            // center before interpolation; do not sweep it through the tank.
+            if a.bounds[2] == 0.0 {
+                a.bounds[..2].copy_from_slice(&b.bounds[..2]);
+            }
+            if b.bounds[2] == 0.0 {
+                b.bounds[..2].copy_from_slice(&a.bounds[..2]);
+            }
+            let lerp = |x: f32, y: f32| x + alpha * (y - x);
+            Flow {
+                bounds: std::array::from_fn(|j| lerp(a.bounds[j], b.bounds[j])),
+                contour: std::array::from_fn(|j| lerp(a.contour[j], b.contour[j])),
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ordinary_contacts_shed_few_owned_drops_from_both_rims_and_open_wax() {
+        let mut tank = Tank::default();
+        let mut spawned = [[0; 3]; 2]; // release, dock, free-body contact
+        let mut reverse = [0; 2];
+        let mut moving = 0;
+        for tick in 0..240 * 120 {
+            let previous = tank.ejecta.0;
+            let parcels = tank.parcel;
+            tank.step();
+            for (a, b) in previous.into_iter().zip(tank.ejecta.0) {
+                if a.area > 0.0 && b.area > 0.0 {
+                    assert_eq!(a.area, b.area, "a live drop cannot be replaced");
+                    assert!((a.y - b.y).abs() < 0.04 && (a.x - b.x).abs() < 0.04);
+                    moving += usize::from((a.y - b.y).abs() > 0.002);
+                } else if b.area > 0.0 {
+                    let split = parcels.iter().zip(tank.parcel).enumerate().find(
+                        |(slot, (before, after))| {
+                            slot % 2 == b.end
+                                && before.phase == Phase::Bud
+                                && after.phase == Phase::Free
+                        },
+                    );
+                    let kind = if let Some((_, (_, head))) = split {
+                        if b.vy * DIRECTIONS[b.end] < 0.0 {
+                            assert!(head.vy * b.vy < 0.0);
+                            reverse[b.end] += 1;
+                            eprintln!(
+                                "reverse bead at {:.3}s end {}",
+                                f64::from(tick + 1) * DT,
+                                b.end
+                            );
+                        }
+                        0
+                    } else if parcels.iter().zip(tank.parcel).enumerate().any(
+                        |(slot, (before, after))| {
+                            slot % 2 != b.end
+                                && before.phase == Phase::Dock
+                                && after.phase == Phase::Dock
+                                && before.dock.progress < 0.43
+                                && after.dock.progress >= 0.43
+                        },
+                    ) {
+                        1
+                    } else {
+                        assert!(
+                            (b.y - from_end(b.end, 0.0)).abs() > 0.8,
+                            "rim ejection without a recoil or arrival"
+                        );
+                        2
+                    };
+                    spawned[b.end][kind] += 1;
+                    assert!((0.014..=0.04).contains(&b.area));
+                    if tick < 24 * 120 {
+                        eprintln!(
+                            "drop at {:.2}s end {} kind {kind}",
+                            f64::from(tick + 1) * DT,
+                            b.end
+                        );
+                    }
+                }
+            }
+        }
+        eprintln!("ejections by end and kind: {spawned:?}");
+        assert!(spawned.iter().all(|end| end[0] >= 2 && end[1] >= 2));
+        assert!(reverse.into_iter().all(|n| n > 0));
+        assert!(spawned.iter().map(|end| end[2]).sum::<usize>() >= 1);
+        assert!(spawned.iter().flatten().sum::<usize>() <= 55 && moving > 480);
+    }
+
+    #[test]
+    fn return_stretches_before_draining_and_recoils_at_both_ends() {
+        for i in 0..2 {
+            let receiver = 1 - i;
+            let sign = DIRECTIONS[i];
+            let mut tank = Tank::default();
+            tank.parcel[i] = Parcel {
+                phase: Phase::Free,
+                area: 0.75,
+                x: 0.16,
+                y: from_end(receiver, 2.1),
+                vy: sign * 0.48,
+                heat: 0.65,
+                adhesion: 0.55,
+                ..Parcel::default()
+            };
+            // A separate launch also kicks the rim. Keep this witness to a
+            // single return so that release can't pass the recoil assertion.
+            let step_return = |tank: &mut Tank| {
+                for pool in &mut tank.pool {
+                    pool.readiness = 0.0;
+                }
+                tank.step();
+            };
+            for _ in 0..4 * 120 {
+                if tank.parcel[i].phase == Phase::Dock {
+                    break;
+                }
+                step_return(&mut tank);
+            }
+            let start = tank.parcel[i];
+            assert_eq!(start.phase, Phase::Dock, "end {receiver}: no arrival");
+            let (mut nose, mut pull, mut recoil) = (false, false, false);
+            let start_shape = tank.shapes(WIDTH, HEIGHT)[2 + i];
+            let [_, y, rx, ry] = start_shape.bounds.map(f64::from);
+            let mut tail = sign * y - ry;
+            let mut compressed = false;
+            let mut peak_flux = 0.0_f64;
+            for j in 0..5 * 120 {
+                let previous = tank.parcel[i].area;
+                step_return(&mut tank);
+                let current = tank.parcel[i];
+                let flux = (previous - current.area) / DT;
+                if j == 0 {
+                    assert!(
+                        flux < 0.025,
+                        "end {receiver}: mass drains at first contact ({flux})"
+                    );
+                }
+                peak_flux = peak_flux.max(flux);
+                if current.phase == Phase::Dock {
+                    let shapes = tank.shapes(WIDTH, HEIGHT);
+                    let [_, y, width, height] = shapes[2 + i].bounds.map(f64::from);
+                    let [_, neck_y, neck_width, neck_height] =
+                        shapes[2 + PARCELS + i].bounds.map(f64::from);
+                    let next_tail = sign * y - height;
+                    assert!(
+                        next_tail >= tail - 0.0015,
+                        "end {receiver}: rear edge backs away ({tail:.4} to {next_tail:.4})"
+                    );
+                    tail = next_tail;
+                    if current.area >= start.area * 0.85 {
+                        assert!(
+                            width >= 0.90 * rx && height <= 1.10 * ry,
+                            "end {receiver}: the rounded body flattened during the pull"
+                        );
+                        nose |= neck_width >= 0.025
+                            && sign * neck_y + neck_height > sign * y + height + 0.10
+                            && sign * neck_y - neck_height > tail;
+                    }
+                }
+                pull |= current.vy * sign > start.vy * sign * 1.30;
+                compressed |= tank.pool[receiver].ripple.displacement > 0.045;
+                recoil |= compressed && tank.pool[receiver].ripple.displacement < -0.025;
+            }
+            assert_eq!(tank.parcel[i].phase, Phase::Empty);
+            assert!(
+                nose && pull && recoil && peak_flux > 0.30,
+                "end {receiver}: one-sided nose={nose}, pull={pull}, recoil={recoil}, flux={peak_flux}"
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_drift_is_slower_without_losing_the_fast_drops() {
+        let mut tank = Tank::default();
+        let (mut distance, mut samples, mut fast, mut fastest_small) = (0.0, 0, 0, 0.0_f64);
+        let (mut large_speed, mut large_samples) = (0.0, 0);
+        for _ in 0..120 * 240 {
+            tank.step();
+            for p in tank.parcel.into_iter().filter(|p| p.phase == Phase::Free) {
+                let speed = p.vy.abs();
+                distance += speed;
+                samples += 1;
+                fast += usize::from(speed > 0.89);
+                if p.area < 0.33 {
+                    fastest_small = fastest_small.max(speed);
+                }
+                if p.area > 0.66 {
+                    large_speed += speed;
+                    large_samples += 1;
+                }
+            }
+        }
+        let average = distance / samples as f64;
+        let large = large_speed / large_samples as f64;
+        let fast_share = fast as f64 / samples as f64;
+        eprintln!(
+            "free travel: mean {average:.3}, large {large:.3}, small peak {fastest_small:.3}, fast share {fast_share:.3}"
+        );
+        assert!(
+            (0.48..=0.63).contains(&average),
+            "ordinary drift {average:.3}"
+        );
+        assert!(
+            large < 0.60 && large_samples > 1200,
+            "large drift {large:.3}"
+        );
+        assert!(
+            fastest_small > 0.95 && fast_share < 0.16,
+            "need brief faster passes, not a faster tank"
+        );
+    }
+
+    #[test]
+    fn departing_head_stays_round_and_reclaims_a_recoiling_tail() {
+        for end in 0..2 {
+            let mut tank = Tank::default();
+            let sign = DIRECTIONS[end] as f32;
+            let root = if end == 0 { 0.0 } else { HEIGHT as f32 };
+            let head = 2 + end;
+            let neck = head + PARCELS;
+            let mut biggest_head = 0.0_f32;
+            let mut before = None;
+            let mut detached = None;
+            let mut recovered = false;
+            let mut peak_speed = 0.0_f64;
+            for _ in 0..10 * 120 {
+                tank.step();
+                let p = tank.parcel[end];
+                let shapes = tank.shapes(WIDTH, HEIGHT);
+                let [_, y, rx, ry] = shapes[head].bounds;
+                let [_, tail_y, tx, ty] = shapes[neck].bounds;
+                let head_area = rx * ry;
+                if p.phase == Phase::Bud && p.area > p.target * 0.6 {
+                    assert!(ry / rx < 1.32, "end {end}: the head becomes a long oval");
+                    biggest_head = biggest_head.max(head_area);
+                    before = Some((y, head_area));
+                } else if p.phase == Phase::Free {
+                    let (at_release, small_head) = before.expect("observed late attached head");
+                    assert!(
+                        small_head < biggest_head * 0.95,
+                        "end {end}: no late draw into the tail"
+                    );
+                    if tx > 0.0 && sign * (tail_y - root) - ty > 0.55 && ty > ry * 0.25 {
+                        detached.get_or_insert((head_area, p.vy.abs()));
+                    }
+                    if detached.is_some() {
+                        peak_speed = peak_speed.max(p.vy.abs());
+                    }
+                    if sign * (y - at_release) > 0.28 && tx == 0.0 {
+                        let (small, speed) =
+                            detached.expect("visible recoiling tail after separation");
+                        assert!(
+                            head_area > small * 1.08,
+                            "end {end}: head did not recover tail wax"
+                        );
+                        assert!(
+                            peak_speed > speed + 0.02,
+                            "end {end}: tail did not kick the head onward ({speed:.3} → {peak_speed:.3})"
+                        );
+                        recovered = true;
+                        break;
+                    }
+                }
+            }
+            assert!(detached.is_some(), "end {end}: no recoiling tail");
+            assert!(recovered, "end {end}: the tail never finished recoiling");
+        }
+    }
+
+    #[test]
+    fn both_pools_sometimes_feed_a_long_tether_before_release() {
+        let mut tank = Tank::default();
+        let mut drawing = [0; PARCELS];
+        let mut long = [Vec::new(), Vec::new()];
+        let mut short = [Vec::new(), Vec::new()];
+        let mut ranges = [(f64::INFINITY, 0.0_f64, f64::INFINITY, 0.0_f64); 2];
+        for _ in 0..120 * 240 {
+            let before = tank.parcel;
+            tank.step();
+            for (slot, (past, p)) in before.into_iter().zip(tank.parcel).enumerate() {
+                let i = slot % 2;
+                if p.phase == Phase::Bud {
+                    drawing[slot] += 1;
+                } else if past.phase == Phase::Bud && p.phase == Phase::Free {
+                    let extension = (p.y - from_end(i, 0.24)).abs();
+                    let event = (drawing[slot] as f64 * DT, p.area);
+                    if slot < 2 {
+                        if extension > 1.95 {
+                            long[i].push(event);
+                        } else if extension < 1.53 {
+                            short[i].push(event);
+                        }
+                    }
+                    let (min, max, slow, fast) = &mut ranges[i];
+                    *min = min.min(p.area);
+                    *max = max.max(p.area);
+                    let average = extension / event.0;
+                    *slow = slow.min(average);
+                    *fast = fast.max(average);
+                    drawing[slot] = 0;
+                }
+            }
+        }
+        for (min, max, slow, fast) in ranges {
+            assert!(min < 0.24 && max > 0.68 && fast > slow * 1.5);
+        }
+        for i in 0..2 {
+            assert!(
+                !long[i].is_empty() && !short[i].is_empty(),
+                "end {i}: long {:?}, short {:?}",
+                long[i],
+                short[i]
+            );
+            let average = |events: &[(f64, f64)]| {
+                let n = events.len() as f64;
+                (
+                    events.iter().map(|p| p.0).sum::<f64>() / n,
+                    events.iter().map(|p| p.1).sum::<f64>() / n,
+                )
+            };
+            let (long_time, long_mass) = average(&long[i]);
+            let (short_time, short_mass) = average(&short[i]);
+            assert!(
+                long_time > short_time + 0.45 && long_mass > short_mass + 0.04,
+                "end {i} long ({long_time:.2}s, {long_mass:.2}), short ({short_time:.2}s, {short_mass:.2})"
+            );
+        }
+    }
+
+    #[test]
+    fn wax_is_conserved_and_all_parcels_cross_dock_and_recur() {
+        let mut tank = Tank::default();
+        let initial: f64 = tank.pool.iter().map(|p| p.area).sum();
+        let mut prior = [Phase::Empty; PARCELS];
+        let mut transitions = [[0; 3]; PARCELS];
+        let mut side_by_side = 0;
+        let mut free_counts = [0; PARCELS + 1];
+        let mut largest_area = 0.0_f64;
+        let mut large_releases = 0;
+        for _ in 0..120 * 240 {
+            tank.step();
+            let wax = tank.pool.iter().map(|p| p.area).sum::<f64>()
+                + tank.parcel.iter().map(|p| p.area).sum::<f64>()
+                + tank.ejecta.0.iter().map(|p| p.area).sum::<f64>();
+            assert!((wax - initial).abs() < 1e-8);
+            let mut free = 0;
+            for (i, p) in tank.parcel.into_iter().enumerate() {
+                assert!(p.y.is_finite() && p.x.is_finite());
+                assert!(p.area >= 0.0 && tank.pool[i % 2].area >= MIN_POOL);
+                if p.phase == Phase::Free {
+                    free += 1;
+                    largest_area = largest_area.max(p.area);
+                }
+                if p.phase != prior[i] {
+                    match (prior[i], p.phase) {
+                        (Phase::Empty, Phase::Bud) => transitions[i][0] += 1,
+                        (Phase::Bud, Phase::Free) => {
+                            transitions[i][1] += 1;
+                            large_releases += usize::from(p.area > 0.78);
+                        }
+                        (Phase::Free, Phase::Dock) => transitions[i][2] += 1,
+                        (Phase::Dock, Phase::Empty) => {}
+                        pair => panic!("invalid parcel transition {pair:?}"),
+                    }
+                    prior[i] = p.phase;
+                }
+            }
+            free_counts[free] += 1;
+            for end in 0..2 {
+                assert!(
+                    tank.parcel[end].phase != Phase::Bud
+                        || tank.parcel[end + 2].phase != Phase::Bud
+                );
+            }
+            let [a, b, ..] = tank.parcel;
+            if a.phase == Phase::Free
+                && b.phase == Phase::Free
+                && (a.y - b.y).abs() < 0.85
+                && a.vy > 0.0
+                && b.vy < 0.0
+            {
+                side_by_side += 1;
+            }
+        }
+        eprintln!(
+            "transitions {transitions:?}, free counts {free_counts:?}, largest {largest_area:.2}, large releases {large_releases}"
+        );
+        assert!(transitions[..2].iter().flatten().all(|&n| n >= 8));
+        assert!(transitions[2..].iter().flatten().all(|&n| n >= 3));
+        assert!(
+            free_counts[3] + free_counts[4] > 120,
+            "three-way circulation must last, not just flash for a tick"
+        );
+        assert!(large_releases >= 3 && largest_area > 0.80);
+        assert!(
+            side_by_side > 120,
+            "both directions must be visible passing in the same tank"
+        );
+    }
+
+    #[test]
+    fn contact_changes_both_parcels_and_release_rebounds_then_settles() {
+        let mut tank = Tank::default();
+        let make = |x, vy, side| Parcel {
+            phase: Phase::Free,
+            area: 0.55,
+            x,
+            y: 4.0,
+            vy,
+            side,
+            ..Parcel::default()
+        };
+        // Exercise a non-primary slot against a larger parcel too.
+        tank.parcel[0] = make(-0.25, 0.72, -1.0);
+        tank.parcel[3] = Parcel {
+            area: 0.23,
+            ..make(0.25, -0.72, 1.0)
+        };
+        assert!(tank.interact() > 0.0);
+        let [a, _, _, b] = tank.parcel;
+        assert!(a.vx < 0.0 && b.vx > 0.0 && a.vy < 0.72 && b.vy > -0.72);
+        assert!((a.area * a.vx + b.area * b.vx).abs() < 1e-12);
+        assert!(a.strain.velocity > 0.0 && b.strain.velocity > 0.0);
+        let mut s = Spring {
+            displacement: 0.42,
+            velocity: -2.05,
+        };
+        let mut low = 0.0_f64;
+        for _ in 0..600 {
+            s.step(0.0);
+            low = low.min(s.displacement);
+        }
+        assert!(low < -0.20 && s.displacement.abs() < 0.004);
+    }
+
+    #[test]
+    fn incremental_and_direct_seek_match_after_resize_and_rewind() {
+        let mut live = Timeline::default();
+        for frame in 0..600 {
+            live.sample(f64::from(frame) / 30.0, 1.15, 4.3);
+        }
+        for time in [20.005, 0.0, 7.31, 86.7] {
+            let mut direct = Timeline::default();
+            assert_eq!(
+                live.sample(time, WIDTH, HEIGHT),
+                direct.sample(time, WIDTH, HEIGHT)
+            );
+        }
+    }
+}

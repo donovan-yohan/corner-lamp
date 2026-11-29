@@ -1,0 +1,299 @@
+use crate::{
+    flow::Flow,
+    gpu::{Gpu, Readback, instance},
+    scene::{Canvas, DEFAULT_GLOW, DEFAULT_INTENSITY, PRESETS, Uniforms, colors},
+};
+
+const SIZE: [u32; 2] = [320, 640];
+const CENTER_Y: f32 = 1.10;
+
+#[test]
+fn saturation_adds_chroma_without_raising_luma_or_clipping() {
+    use crate::scene::{MAX_SATURATION, solar_palette};
+
+    let gpu = Gpu::new(&Gpu::adapter(&instance(), None).unwrap()).unwrap();
+    let day = crate::solar::SolarDay::FIXED_LOCAL;
+    let (solar, intensity) = solar_palette(day, day.set, DEFAULT_INTENSITY);
+    for (name, palette, intensity) in [
+        ("amber", colors(PRESETS[0].colors), DEFAULT_INTENSITY),
+        ("sunset", solar, intensity),
+    ] {
+        let frame = Uniforms::new(
+            Canvas::new(SIZE, [682.0, 2560.0]),
+            28.0,
+            palette,
+            intensity,
+            DEFAULT_GLOW,
+        );
+        let base = render(&gpu, &frame, &format!("saturation-{name}-base"));
+        let rich = render(
+            &gpu,
+            &frame.with_saturation(MAX_SATURATION),
+            &format!("saturation-{name}-rich"),
+        );
+        let luma = |p: &[u8; 3]| {
+            0.2126 * f32::from(p[0]) + 0.7152 * f32::from(p[1]) + 0.0722 * f32::from(p[2])
+        };
+        let spread = |p: &[u8; 3]| u64::from(p.iter().max().unwrap() - p.iter().min().unwrap());
+        let (mut before, mut after, mut max_luma_error) = (0, 0, 0.0_f32);
+        for (a, b) in base.as_chunks::<3>().0.iter().zip(rich.as_chunks::<3>().0) {
+            max_luma_error = max_luma_error.max((luma(a) - luma(b)).abs());
+            assert!(a.iter().zip(b).all(|(&a, &b)| b != 255 || a == 255));
+            before += spread(a);
+            after += spread(b);
+        }
+        eprintln!(
+            "{name}: chroma ratio {:.2}, max luma delta {max_luma_error:.3}/255",
+            after as f64 / before as f64
+        );
+        assert!(after * 100 > before * 115 && max_luma_error <= 1.01);
+    }
+}
+
+fn fixture() -> Uniforms {
+    let mut frame = Uniforms::new(
+        Canvas::new(SIZE, SIZE.map(|n| n as f32)),
+        8.0,
+        colors(PRESETS[0].colors),
+        DEFAULT_INTENSITY,
+        DEFAULT_GLOW,
+    );
+    // Keep the production floor and optics, without unrelated emitters.
+    frame.currents.fill(Flow::default());
+    frame.bubbles.fill([-4.0, -4.0, 0.01, 0.0]);
+    frame
+}
+
+fn isolated_piece(frame: &mut Uniforms, slot: usize, x: f32) {
+    frame.currents[slot].bounds = [x, CENTER_Y, 0.10, 0.115];
+}
+
+fn render(gpu: &Gpu, frame: &Uniforms, name: &str) -> Vec<u8> {
+    let base = gpu.new_base(SIZE);
+    let mut readback = Readback::new(&gpu.device, SIZE);
+    let mut encoder = gpu.encoder();
+    gpu.draw_lamp(&mut encoder, &base, frame);
+    readback.copy(&mut encoder, &base.target);
+    let submission = gpu.queue.submit([encoder.finish()]);
+    readback.begin();
+    let rgb = readback.wait_rgb(&gpu.device, submission).unwrap();
+    if let Some(dir) = std::env::var_os("CORNER_LAMP_TEST_EVIDENCE") {
+        let path = std::path::Path::new(&dir).join(format!("{name}.png"));
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .unwrap();
+        let mut output = png::Encoder::new(std::io::BufWriter::new(file), SIZE[0], SIZE[1]);
+        output.set_color(png::ColorType::Rgb);
+        output.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+        let mut png = output.write_header().unwrap();
+        png.write_image_data(&rgb).unwrap();
+        png.finish().unwrap();
+    }
+    rgb
+}
+
+fn luma_at(rgb: &[u8], dx: i32, dy: i32) -> f32 {
+    let x = SIZE[0] as i32 / 2 + dx;
+    let y = SIZE[1] as i32 - (CENTER_Y * SIZE[0] as f32).round() as i32 + dy;
+    let i = ((y * SIZE[0] as i32 + x) * 3) as usize;
+    0.213 * f32::from(rgb[i]) + 0.715 * f32::from(rgb[i + 1]) + 0.072 * f32::from(rgb[i + 2])
+}
+
+fn pool(rgb: &[u8]) -> f32 {
+    let luma: f32 = (-6..=6)
+        .flat_map(|y| (-6..=6).map(move |x| luma_at(rgb, x, y)))
+        .sum();
+    luma / 169.0
+}
+
+#[test]
+fn two_wax_emitters_add_light_in_the_open_gap() {
+    let gpu = Gpu::new(&Gpu::adapter(&instance(), None).unwrap()).unwrap();
+    let empty = fixture();
+    let mut left = empty;
+    isolated_piece(&mut left, 2, -0.24);
+    let mut right = empty;
+    isolated_piece(&mut right, 3, 0.24);
+    let mut both = left;
+    isolated_piece(&mut both, 3, 0.24);
+    let mut closer = empty;
+    isolated_piece(&mut closer, 2, -0.19);
+    isolated_piece(&mut closer, 3, 0.19);
+
+    let dark = pool(&render(&gpu, &empty, "wax-empty"));
+    let lone_left = pool(&render(&gpu, &left, "wax-left"));
+    let lone_right = pool(&render(&gpu, &right, "wax-right"));
+    let pair = pool(&render(&gpu, &both, "wax-both"));
+    let approach = pool(&render(&gpu, &closer, "wax-closer"));
+    let mut glow_off = both;
+    glow_off.optics[0] = 0.0;
+    let no_glow = pool(&render(&gpu, &glow_off, "wax-glow-off"));
+    let independent = lone_left.min(lone_right) - dark;
+    let overlap = pair - lone_left.max(lone_right);
+    eprintln!(
+        "{:?} open-gap luma (8-bit): empty {dark:.2}, left {lone_left:.2}, right {lone_right:.2}, pair {pair:.2}, closer {approach:.2}, pair glow-off {no_glow:.2}",
+        gpu.info.backend
+    );
+    assert!(
+        independent >= 2.0,
+        "both individual glow sources should be visible in the gap"
+    );
+    assert!(
+        overlap >= 1.5 && overlap >= independent * 0.35,
+        "the second source should add light, not be replaced by the brightest source: contribution {overlap:.2} of {independent:.2}"
+    );
+    assert!(
+        approach > pair + 1.0 && approach < 210.0,
+        "closer halos should brighten the still-open gap without clipping"
+    );
+    assert!(
+        (no_glow - dark).abs() < 1.0,
+        "the extra light is glow, not an enlarged wax silhouette"
+    );
+}
+
+#[test]
+fn a_round_wax_drop_scatters_without_an_axis_aligned_smear() {
+    let gpu = Gpu::new(&Gpu::adapter(&instance(), None).unwrap()).unwrap();
+    let mut empty = fixture();
+    // Hold emission and glass tint fixed across height to isolate the halo
+    // rather than measuring the normal temperature gradient in the tank.
+    empty.colors = colors([0xf16a36, 0xf16a36, 0xf16a36, 0x441d32]);
+    let mut drop = empty;
+    isolated_piece(&mut drop, 2, 0.0);
+    drop.currents[2].bounds[3] = 0.10;
+    let background = render(&gpu, &empty, "round-halo-empty");
+    let frame = render(&gpu, &drop, "round-halo-drop");
+    let at = |dx, dy| {
+        (-3..=3)
+            .flat_map(|y| (-3..=3).map(move |x| (x + dx, y + dy)))
+            .map(|(x, y)| luma_at(&frame, x, y) - luma_at(&background, x, y))
+            .sum::<f32>()
+            / 49.0
+    };
+    // Compare patches at the same distance from a 32-pixel radius drop.
+    let axes = [at(78, 0), at(-78, 0), at(0, 78), at(0, -78)];
+    let horizontal = (axes[0] + axes[1]) * 0.5;
+    let vertical = (axes[2] + axes[3]) * 0.5;
+    eprintln!("round drop open-liquid halo lift by axis (8-bit): {axes:?}");
+    assert!(
+        horizontal.min(vertical) >= 1.0,
+        "a broad, visible halo must reach around the round drop"
+    );
+    assert!(
+        (0.74..=1.35).contains(&(horizontal / vertical)),
+        "a round drop should not cast an intense smear along only one screen axis"
+    );
+}
+
+fn contrast_profile(rgb: &[u8], background: &[u8]) -> (Vec<f32>, f32) {
+    let mut response: Vec<_> = (-17..=17)
+        .flat_map(|y| (-17..=17).map(move |x| luma_at(rgb, x, y) - luma_at(background, x, y)))
+        .collect();
+    let peak = response.iter().map(|value| value.abs()).fold(0.0, f32::max);
+    assert!(
+        peak >= 2.5,
+        "the bubble should be distinguishable from empty liquid"
+    );
+    for value in &mut response {
+        *value /= peak;
+    }
+    (response, peak)
+}
+
+#[test]
+fn equal_sized_air_bubbles_have_distinct_optical_signatures() {
+    let gpu = Gpu::new(&Gpu::adapter(&instance(), None).unwrap()).unwrap();
+    let empty = fixture();
+    let background = render(&gpu, &empty, "air-empty");
+    let variants = [
+        (2, "air-pin"),
+        (9, "air-pearl"),
+        (17, "air-glint"),
+        (24, "air-lens"),
+    ];
+    let profiles = variants.map(|(slot, name)| {
+        let mut frame = empty;
+        // Same center, radius, and shear: size, trajectory, and absolute
+        // brightness can't rescue identical optical profiles.
+        frame.bubbles[slot] = [0.0, CENTER_Y, 0.045, 0.0];
+        contrast_profile(&render(&gpu, &frame, name), &background)
+    });
+    for (a, b) in [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)] {
+        let (left, left_peak) = &profiles[a];
+        let (right, right_peak) = &profiles[b];
+        let difference = left
+            .iter()
+            .zip(right)
+            .map(|(x, y)| (x - y).abs())
+            .sum::<f32>()
+            / left.len() as f32;
+        let (a, b) = (variants[a].1, variants[b].1);
+        eprintln!(
+            "{a} vs {b}: normalized difference {difference:.3}, peaks {left_peak:.2}/{right_peak:.2}"
+        );
+        assert!(
+            difference >= 0.035,
+            "{a} and {b} still look like the same bubble profile"
+        );
+    }
+}
+
+#[test]
+fn a_large_air_lens_has_visible_arcs_but_does_not_paint_over_wax() {
+    let gpu = Gpu::new(&Gpu::adapter(&instance(), None).unwrap()).unwrap();
+    let empty = fixture();
+    let mut air = empty;
+    air.bubbles[24] = [0.0, CENTER_Y, 0.035, 0.0];
+    let clear = render(&gpu, &empty, "air-lens-clear");
+    let lens = render(&gpu, &air, "air-lens-open");
+    let delta = |dx, dy| luma_at(&lens, dx, dy) - luma_at(&clear, dx, dy);
+    let bright = (-14..=14)
+        .flat_map(|y| (-14..=14).map(move |x| delta(x, y)))
+        .fold(0.0_f32, f32::max);
+    assert!(
+        bright >= 23.0 && delta(0, 0) < -1.0,
+        "lens arc lift {bright}, core {}",
+        delta(0, 0)
+    );
+    let mut wax = empty;
+    isolated_piece(&mut wax, 2, 0.0);
+    let wax_only = render(&gpu, &wax, "air-lens-wax-only");
+    wax.bubbles = air.bubbles;
+    let occluded = render(&gpu, &wax, "air-lens-hidden");
+    assert!(
+        wax_only == occluded,
+        "background lens leaked through an opaque wax body"
+    );
+}
+
+#[test]
+fn a_subpixel_bubble_keeps_its_light_between_raster_samples() {
+    let gpu = Gpu::new(&Gpu::adapter(&instance(), None).unwrap()).unwrap();
+    let empty = fixture();
+    let background = render(&gpu, &empty, "air-phase-empty");
+    let density = SIZE[0] as f32;
+    let anchor_y = (CENTER_Y * density).floor() + 0.5;
+    let mut extremes = [f32::INFINITY, 0.0_f32];
+    for (i, [x, y]) in [[0.5, 0.0], [0.75, 0.25], [1.0, 0.0], [0.5, 0.5], [1.0, 0.5]]
+        .into_iter()
+        .enumerate()
+    {
+        let mut frame = empty;
+        frame.bubbles[2] = [x / density, (anchor_y + y) / density, 0.48 / density, 0.0];
+        let image = render(&gpu, &frame, &format!("air-phase-{i}"));
+        let integrated: f32 = (-4..=4)
+            .flat_map(|dy| (-4..=4).map(move |dx| (dx, dy)))
+            .map(|(dx, dy)| (luma_at(&image, dx, dy) - luma_at(&background, dx, dy)).max(0.0))
+            .sum();
+        extremes[0] = extremes[0].min(integrated);
+        extremes[1] = extremes[1].max(integrated);
+    }
+    eprintln!("subpixel highlight, corner-to-center integrated range: {extremes:?}");
+    assert!(
+        extremes[1] >= 2.0 && extremes[0] >= 0.75 * extremes[1],
+        "the tiny bubble shouldn't brighten and disappear as it crosses pixel boundaries"
+    );
+}

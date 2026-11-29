@@ -1,0 +1,81 @@
+# Corner Lamp — Eddies
+
+Native Rust desktop lamp for the HYTE portrait display. Rust drives the convection and wgpu renders the scene (Direct3D 12 on Windows, Metal on macOS). No browser, WebView or Desktop Ambient installation is needed. From this repository's root, use Rust 1.95+ and build from the lockfile:
+
+```powershell
+cargo build --locked --release
+.\target\release\corner-lamp.exe
+# Optional: start with the feed on, borderless on display 2
+.\target\release\corner-lamp.exe --feed --fullscreen --display 2
+```
+
+On Windows, `corner-lamp.exe` is a GUI application: opening it in Explorer does not create a console. Command-line flags still work. For diagnostic text and a synchronous exit code from PowerShell, run with redirected standard handles:
+
+```powershell
+$lamp = Start-Process .\target\release\corner-lamp.exe -ArgumentList '--help' -RedirectStandardOutput .\lamp-out.txt -RedirectStandardError .\lamp-error.txt -Wait -PassThru
+Get-Content .\lamp-out.txt, .\lamp-error.txt
+$lamp.ExitCode
+```
+
+With Corner Lamp focused, press `Ctrl+,` on Windows or `Cmd+,` on macOS to toggle controls. There is no button over the lamp. Choose a display while windowed and use **Save selected display for full screen** to launch there next time. **Start windowed instead** clears the saved display. If the saved display is unavailable, the lamp opens in a window. `--windowed` and `--fullscreen [--display N]` override placement for one launch; the numbered list in controls uses the same order as `--display N`. `F11` toggles full screen; `Esc` closes controls and leaves full screen. The palette, follow mode, intensity, glow and motion save automatically. Display placement and the Desktop Ambient feed retain their existing settings.
+
+The viewport is the tank, with no drawn bottle or cap. The base and crown hold wax between bursts. In the portrait target, resizing changes travel room without stretching the bulbs; very small logical windows reduce the shapes isotropically so they remain readable. Display scaling changes raster density, not logical geometry.
+
+Most resting wax sits beyond the viewport, leaving a narrow rim at each end. Apart from those rims, visible wax belongs to a moving parcel, its neck, or a small detached droplet. On return, a bulb stretches toward the receiving rim before it drains. The rim compresses and rebounds as the returning wax flows into it.
+
+Stronger pinches, returns, and mid-tank contacts can shed a small wax droplet. Droplets carry wax from the impact, arc through the liquid, and return it to a rim. Gentle contacts do not shed droplets.
+
+At departure, a rounded head draws away against a trailing neck. Draws vary in size, reach and speed, and a smaller lobe can follow once the first neck clears. Some wax moves into the neck before the snap, then folds back into the head, nudging it onward and making it wobble. A strong split can also leave a small bead moving back toward the rim while its larger head moves away.
+
+The window targets 30 FPS. Sustained late redraws or unfinished artwork submissions first lower the internal render resolution, then step down to 20 or 15 FPS if necessary. It keeps the last completed artwork instead of queueing catch-up draws, and raises quality one step at a time after a sustained on-time period. The lamp does not detect games or change process priority. Fullscreen placement and the lighting feed's scene aspect stay fixed during a quality change.
+
+The Rust motion model circulates a conserved wax budget between two reservoirs. Some draws are stickier than others: they feed a longer, slower lobe and keep its neck visible longer, taking more wax when the reservoir has room. Lower-adhesion drops sever sooner. Large bodies ease into a slow drift; smaller drops can kick away from the neck and settle into a cruise. Either end can shed a second, smaller parcel once its leading one clears the mouth. The reservoirs also skip some secondary launches, leaving more wax for a larger lobe. Rising and falling parcels squash and recoil against each other, then return their wax on arrival. It is a reduced-order model, not a full two-fluid simulation. The GPU draws the resulting shapes as one continuous field. Color changes gradually with height, not with a shaded plane across each form.
+
+**Glow** controls a colored halo along the actual contours and a softer spread into the liquid. Nearby emitters add their light outside the wax without changing its interior pigment. Pin glints, translucent pearls, broken glints, and occasional larger bubbles with lit arcs drift behind the wax at different speeds.
+
+**Saturation** starts at `1.0` (original color). Try `1.5` on a display that looks washed out. It adjusts the finished color rather than the lamp intensity, works with manual palettes and Follow the sun, and is remembered. The optional Desktop Ambient feed follows the rendered color. To compare without changing preferences, add `--saturation 1.5` to a `--preview` command.
+
+## Solar palettes
+
+**Follow the sun** is an opt-in, standalone mode. It uses a city-level latitude and longitude to estimate sunrise and sunset on the device. There are no API requests, location permissions, or Aether dependencies. The lamp and its Desktop Ambient feed get the same palette.
+
+- **Sunrise:** orange, lilac, and bright blue.
+- **Day:** lime, leaf green, and jade.
+- **Sunset:** gold, magenta, and purple.
+- **Night:** lower-intensity cobalt and indigo.
+
+The sunrise and sunset palettes peak at the calculated events. Each eases in and out over 90 minutes on either side, shortened on unusually short days or nights. Hue blends take the short path around the color wheel so the wax stays saturated. The motion speed and saved display do not change. Calculations use UTC and a location-based solar date, not the computer's time zone. They are approximate and do not model local terrain or clouds.
+
+Try it for one launch with `corner-lamp --solar-location 43.65,-79.38` (Toronto example). To use a location at sign-in too, save one `latitude,longitude` line in `%LOCALAPPDATA%\Corner Lamp\solar-location.txt` on Windows, or `~/Library/Application Support/Corner Lamp/solar-location.txt` on macOS, then relaunch. Latitude must be from −65 to +65; the current schedule assumes a daily rise and set. Longitude is −180 to +180, negative west of Greenwich. With no saved appearance, a valid location enables **Follow the sun** by default. After that, the checkbox and manual palette choice are remembered. With no valid location, the follow setting uses local fixed hours (07:00 and 19:00) instead of calculated solar times.
+
+Review a specific solar moment without moving the simulation clock or changing the running app:
+
+```sh
+corner-lamp --preview sunrise.png --solar-location 43.65,-79.38 --solar-at 2026-06-21T05:36:00-04:00 --time 14
+```
+
+## Desktop Ambient feed
+
+Off by default. **Publish lamp colors to Desktop Ambient** saves the opt-in for future launches; `--feed` enables it for one launch. Corner Lamp does not read the screen, change display settings or control LEDs. It downsamples only its own base scene before the control overlay, without cropping or letterboxing the tank. Frames are sent at most 10 times per second from an ephemeral IPv4 loopback socket to `127.0.0.1:47973`. There is no retransmit queue.
+
+| Bytes | Meaning |
+| --- | --- |
+| 0–3 | ASCII `CLF2` |
+| 4–11 | Unsigned Unix epoch milliseconds, little-endian, stamped at send |
+| 12–19 | Width and height of the base scene as two little-endian 32-bit integers |
+| 20–7699 | 64×40 RGB24, row-major, top row first, covering the full scene |
+
+Desktop Ambient is a separate app. Select **Corner Lamp (app only)** there to use this feed. The receiver must support `CLF2` for aspect-aware preview; the lamp works independently with the feed turned off.
+
+## Headless checks
+
+```sh
+cargo test --locked --all-targets
+cargo run --locked --release -- --preview ./amber-detached.png --time 6 --preset amber
+```
+
+`--preview <new.png>` saves an overlay-free frame without a window or network. Optional `--size WIDTHxHEIGHT` gives a 1× canvas and defaults to `341x1280`; `--time` defaults to `3`; `--preset` accepts `amber`, `radio`, `jade`, `citron`, `dusk`. Direct seeks and incremental playback use the same seeded solver. The canvas resize checks test for live edge-to-edge coverage and track the same isolated rendered bodies at different logical sizes and raster densities. Headless playback checks do not measure fullscreen FPS.
+
+The production-shader tests measure connected wax silhouettes without glow or the heater, compare open edges with the same region of a wider render, and verify the continuous contact between approaching forms. Other fixtures check exterior light, the absence of a wax-face band, overlapping halos, distinct air bubbles at the same size, and highlight stability between pixel centers.
+
+`corner-lamp --feed-test <port>` renders the same shader at a fixed portrait aspect and sends 20 moving frames over about two seconds to an isolated localhost listener. Use a free test port, not the reserved live port `47973`. The test suite binds a spare port itself. Neither headless command needs a window, but both need a working Metal or DX12 adapter.

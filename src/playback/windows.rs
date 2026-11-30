@@ -32,9 +32,10 @@ use windows_sys::Win32::{
     System::{
         IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
         Pipes::{
-            ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientSessionId,
-            GetNamedPipeServerProcessId, GetNamedPipeServerSessionId, PIPE_READMODE_MESSAGE,
-            PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE, PIPE_WAIT, WaitNamedPipeW,
+            ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
+            GetNamedPipeClientSessionId, GetNamedPipeServerProcessId, GetNamedPipeServerSessionId,
+            PIPE_READMODE_MESSAGE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE, PIPE_WAIT,
+            WaitNamedPipeW,
         },
         Threading::{
             CreateEventW, GetCurrentProcess, INFINITE, OpenProcess, OpenProcessToken,
@@ -145,8 +146,10 @@ impl Endpoint {
     }
 
     fn create_pipe(&self) -> io::Result<OwnedHandle> {
+        // OWNER RIGHTS replaces the account owner's implicit WRITE_DAC grant.
+        // Another logon of the same account must not be able to widen this ACL.
         let sddl = wide(&format!(
-            "O:{}D:P(A;;GRGW;;;{})",
+            "O:{}D:P(A;;RC;;;OW)(A;;GRGW;;;{})",
             self.logon.user_sid, self.logon.logon_sid
         ));
         let mut descriptor = Local(null_mut());
@@ -272,6 +275,36 @@ impl Endpoint {
         }
         Ok(process)
     }
+}
+
+fn authenticated_client(pipe: &OwnedHandle, expected: &LogonIdentity) -> io::Result<OwnedHandle> {
+    let denied = || io::Error::new(io::ErrorKind::PermissionDenied, "different client logon");
+    let mut session = 0;
+    let mut pid = 0;
+    // SAFETY: These slots are valid for the kernel's IDs from this connection.
+    if unsafe { GetNamedPipeClientSessionId(raw(pipe), &mut session) } == 0
+        || session != expected.session
+        || unsafe { GetNamedPipeClientProcessId(raw(pipe), &mut pid) } == 0
+        || pid == 0
+    {
+        return Err(denied());
+    }
+    let process = owned(unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            0,
+            pid,
+        )
+    })?;
+    let mut check = 0;
+    if LogonIdentity::read(raw(&process))? != *expected
+        || unsafe { GetNamedPipeClientProcessId(raw(pipe), &mut check) } == 0
+        || check != pid
+        || unsafe { WaitForSingleObject(raw(&process), 0) } != WAIT_TIMEOUT
+    {
+        return Err(denied());
+    }
+    Ok(process)
 }
 
 fn server_pid(pipe: &OwnedHandle) -> io::Result<u32> {
@@ -499,9 +532,7 @@ impl Server {
                         eprintln!("Corner Lamp playback pipe: {err}");
                         break;
                     }
-                    let mut session = 0;
-                    if unsafe { GetNamedPipeClientSessionId(raw(&pipe), &mut session) } != 0
-                        && session == endpoint.logon.session
+                    if let Ok(_client) = authenticated_client(&pipe, &endpoint.logon)
                         && let Ok(byte) = read_byte(&pipe, Some(&signal))
                     {
                         let command = if byte == STATUS {
@@ -605,6 +636,45 @@ mod tests {
 
     fn current_image() -> Vec<u16> {
         process_image(unsafe { GetCurrentProcess() }).unwrap()
+    }
+
+    #[test]
+    fn server_admits_its_client_logon_not_just_the_same_user_and_session() {
+        let mut endpoint = test_endpoint("client-logon");
+        let pipe = endpoint.create_pipe().unwrap();
+        use windows_sys::Win32::Storage::FileSystem::WRITE_DAC;
+        // An account-owner client cannot reopen the pipe with an ACL-writing grant.
+        let write_dac = owned(unsafe {
+            CreateFileW(
+                endpoint.name.as_ptr(),
+                WRITE_DAC,
+                0,
+                null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED,
+                null_mut(),
+            )
+        });
+        assert_eq!(
+            write_dac.unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        let _client = endpoint.open().unwrap();
+        let connected = operation(&pipe, None, IO_MS, |overlap| unsafe {
+            ConnectNamedPipe(raw(&pipe), overlap)
+        });
+        assert!(
+            connected.is_ok()
+                || connected.unwrap_err().raw_os_error() == Some(ERROR_PIPE_CONNECTED as i32)
+        );
+        assert!(authenticated_client(&pipe, &endpoint.logon).is_ok());
+        endpoint.logon.logon_sid.push_str("-1");
+        assert_eq!(
+            authenticated_client(&pipe, &endpoint.logon)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
     }
 
     #[test]

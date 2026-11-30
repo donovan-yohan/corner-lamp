@@ -1,7 +1,7 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -25,6 +25,7 @@ use winit::{
 use crate::{
     Result, feed,
     gpu::{Base, FeedCapture, Gpu},
+    playback::Mode,
     scene::{
         self, Canvas, DEFAULT_GLOW, DEFAULT_INTENSITY, NOMINAL_TANK, PRESETS, START_TIME, Uniforms,
     },
@@ -168,11 +169,44 @@ impl Settings {
     }
 }
 
+// Keep the last artwork used by the compositor intact when eframe skips a
+// surface frame. Both slots use the same renderer, device and artwork pipeline.
+struct ArtSlot {
+    base: Base,
+    texture: egui::TextureId,
+    frame: Option<ArtFrame>,
+}
+
+struct ArtFrame {
+    canvas: Canvas,
+    clock: f64,
+    timeline: Timeline,
+}
+
+// egui-wgpu calls paint only after it acquires a drawable surface (prepare
+// runs earlier). A skipped presentation must not promote the candidate slot.
+struct Composited(Arc<AtomicUsize>, Option<usize>);
+
+impl egui_wgpu::CallbackTrait for Composited {
+    fn paint(
+        &self,
+        _: egui::PaintCallbackInfo,
+        _: &mut wgpu::RenderPass<'static>,
+        _: &egui_wgpu::CallbackResources,
+    ) {
+        self.0
+            .store(self.1.map_or(0, |index| index + 1), Ordering::Release);
+    }
+}
+
 struct Lamp {
     gpu: Gpu,
     render_state: egui_wgpu::RenderState,
-    base: Base,
-    artwork: egui::TextureId,
+    art: [ArtSlot; 2],
+    selected: Option<usize>,
+    composited: Arc<AtomicUsize>,
+    playback: Mode,
+    resume_origin: Option<(f64, Timeline)>,
     settings: Settings,
     appearance: Appearance,
     last_settings: Settings,
@@ -193,9 +227,21 @@ struct Lamp {
     solar_clock: solar::Clock,
     solar_error: Option<String>,
     feed_wanted: bool,
+    feed_extent: [u32; 2],
+    black_pending: bool,
     publisher: Option<feed::Publisher>,
     capture: Option<FeedCapture>,
     feed_error: Option<String>,
+    #[cfg(test)]
+    work: Work,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Work {
+    submissions: usize,
+    polls: usize,
+    pacing_observations: usize,
 }
 
 impl Lamp {
@@ -216,6 +262,7 @@ impl Lamp {
     fn control_status(&self, window: Option<&Window>) -> impl PartialEq + use<> {
         (
             self.settings,
+            self.playback,
             self.feed_wanted,
             self.monitor.clone(),
             window.is_some_and(|w| w.fullscreen().is_some()),
@@ -237,12 +284,19 @@ impl Lamp {
             render_state.device.clone(),
             render_state.queue.clone(),
         )?;
-        let base = gpu.new_base([1, 1]);
-        let artwork = render_state.renderer.write().register_native_texture(
-            &gpu.device,
-            &base.target.view,
-            wgpu::FilterMode::Linear,
-        );
+        let art = std::array::from_fn(|_| {
+            let base = gpu.new_base([1, 1]);
+            let texture = render_state.renderer.write().register_native_texture(
+                &gpu.device,
+                &base.target.view,
+                wgpu::FilterMode::Linear,
+            );
+            ArtSlot {
+                base,
+                texture,
+                frame: None,
+            }
+        });
         ctx.set_visuals(egui::Visuals {
             window_fill: egui::Color32::from_rgb(35, 25, 31),
             ..egui::Visuals::dark()
@@ -250,8 +304,11 @@ impl Lamp {
         Ok(Self {
             gpu,
             render_state,
-            base,
-            artwork,
+            art,
+            selected: None,
+            composited: Arc::default(),
+            playback: Mode::Running,
+            resume_origin: None,
             settings: Settings::default(),
             appearance: Appearance::default(),
             last_settings: Settings::default(),
@@ -272,16 +329,110 @@ impl Lamp {
             solar_clock: solar::Clock::default(),
             solar_error: None,
             feed_wanted: launch.feed,
+            feed_extent: render_size(egui::vec2(NOMINAL_TANK[0], NOMINAL_TANK[1]), 1.0),
+            black_pending: false,
             publisher: None,
             capture: None,
             feed_error: None,
+            #[cfg(test)]
+            work: Work::default(),
         })
     }
 
+    fn composited_art(&self) -> Option<usize> {
+        self.composited.load(Ordering::Acquire).checked_sub(1)
+    }
+
+    fn set_playback(&mut self, mode: Mode) {
+        if mode == self.playback {
+            return;
+        }
+        if self.playback == Mode::Running {
+            // There can be a newer render whose surface pass was skipped.
+            // Pause/resume must begin at the frame we actually composed.
+            if let Some(frame) = self
+                .composited_art()
+                .and_then(|i| self.art[i].frame.as_ref())
+            {
+                self.clock = frame.clock;
+                self.timeline = frame.timeline.clone();
+            } else if let Some((clock, timeline)) = self.resume_origin.take() {
+                self.clock = clock;
+                self.timeline = timeline;
+            } else {
+                self.clock = START_TIME;
+                self.timeline = Timeline::default();
+            }
+            self.capture = None; // A pending colorful readback must never escape after stop.
+            self.last_paint = None;
+            self.last_animation_attempt = None;
+            self.next_animation = None;
+            self.pacing.reset_observations();
+        }
+        match mode {
+            Mode::Running => {
+                self.black_pending = false;
+                self.resume_origin = Some((self.clock, self.timeline.clone()));
+            }
+            Mode::Paused => self.selected = self.composited_art(),
+            Mode::Off => {
+                self.black_pending = self.feed_wanted;
+                self.selected = None;
+            }
+        }
+        self.playback = mode;
+    }
+
+    fn set_feed_enabled(&mut self, enabled: bool) {
+        if self.feed_wanted != enabled {
+            self.feed_wanted = enabled;
+            self.black_pending = enabled && self.playback == Mode::Off;
+            if !enabled {
+                self.capture = None;
+            }
+        }
+    }
+
+    fn service_black_feed(&mut self, ctx: &egui::Context) -> Result<()> {
+        if !self.black_pending {
+            return Ok(());
+        }
+        if self.publisher.is_none() {
+            // Clear the reservation before fallible I/O. There is no retry loop.
+            self.black_pending = false;
+            self.publisher = Some(feed::Publisher::new(feed::LIVE_PORT)?);
+        }
+        let publisher = self.publisher.as_mut().unwrap();
+        let delay = publisher.delay();
+        if !delay.is_zero() {
+            // One bounded wake preserves the existing receiver rate contract.
+            ctx.request_repaint_after_for(delay, egui::ViewportId::ROOT);
+            return Ok(());
+        }
+        self.black_pending = false;
+        publisher.publish_black(self.feed_extent)?;
+        self.feed_error = None;
+        Ok(())
+    }
+
+    fn feed_failed(&mut self, err: Box<dyn std::error::Error + Send + Sync>) {
+        eprintln!("Corner Lamp feed: {err}");
+        self.feed_error = Some(err.to_string());
+        self.set_feed_enabled(false);
+        self.controls = true;
+    }
+
     fn sync_feed(&mut self) -> Result<()> {
+        if self.playback != Mode::Running {
+            return Ok(());
+        }
         if self.art_busy.load(Ordering::Acquire)
             || self.capture.as_ref().is_some_and(|c| c.readback.pending())
         {
+            #[cfg(test)]
+            {
+                self.work.polls += 1;
+            }
             self.gpu.device.poll(wgpu::PollType::Poll)?;
         }
         if !self.feed_wanted {
@@ -308,12 +459,15 @@ impl Lamp {
     }
 
     fn paint_art(&mut self, ctx: &egui::Context, logical: egui::Vec2, density: f32) {
+        self.feed_extent = render_size(logical * density, 1.0);
+        if self.playback != Mode::Running {
+            if let Err(err) = self.service_black_feed(ctx) {
+                self.feed_failed(err);
+            }
+            return;
+        }
         if let Err(err) = self.sync_feed() {
-            eprintln!("Corner Lamp feed: {err}");
-            self.feed_error = Some(err.to_string());
-            self.feed_wanted = false;
-            self.capture = None;
-            self.controls = true;
+            self.feed_failed(err);
         }
         let now = Instant::now();
         let busy = self.art_busy.load(Ordering::Acquire);
@@ -321,6 +475,10 @@ impl Lamp {
         let animation_due = animated && self.next_animation.is_none_or(|at| now >= at);
         if animation_due {
             if let Some(last) = self.last_animation_attempt.replace(now) {
+                #[cfg(test)]
+                {
+                    self.work.pacing_observations += 1;
+                }
                 self.pacing
                     .observe(now.saturating_duration_since(last), busy);
             }
@@ -332,11 +490,11 @@ impl Lamp {
         }
         let quality = self.pacing.quality();
         let canvas = scene_canvas(logical, density, quality.scale);
-        let advertised_extent = render_size(logical * density, 1.0);
         let elapsed = self
             .last_paint
             .map_or(Duration::ZERO, |last| now.saturating_duration_since(last));
-        let draw = self.last_canvas != Some(canvas)
+        let draw = self.last_paint.is_none()
+            || self.last_canvas != Some(canvas)
             || self.last_settings != self.settings
             || animation_due
             || (self.settings.follow_time && elapsed >= PALETTE_TICK);
@@ -345,16 +503,20 @@ impl Lamp {
         if !busy && (draw || sample) {
             let mut encoder = self.gpu.encoder();
             if draw {
-                if self.base.target.size != canvas.raster {
-                    self.base = self.gpu.new_base(canvas.raster);
+                let index = self
+                    .composited_art()
+                    .map_or(self.selected.unwrap_or(0), |i| i ^ 1);
+                let slot = &mut self.art[index];
+                if slot.base.target.size != canvas.raster {
+                    slot.base = self.gpu.new_base(canvas.raster);
                     self.render_state
                         .renderer
                         .write()
                         .update_egui_texture_from_wgpu_texture(
                             &self.gpu.device,
-                            &self.base.target.view,
+                            &slot.base.target.view,
                             wgpu::FilterMode::Linear,
-                            self.artwork,
+                            slot.texture,
                         );
                 }
                 if self.last_settings.motion > 0.0 {
@@ -373,21 +535,32 @@ impl Lamp {
                 };
                 self.gpu.draw_lamp(
                     &mut encoder,
-                    &self.base,
+                    &slot.base,
                     &self
                         .settings
                         .uniforms(canvas, self.clock, &mut self.timeline, solar),
                 );
+                slot.frame = Some(ArtFrame {
+                    canvas,
+                    clock: self.clock,
+                    timeline: self.timeline.clone(),
+                });
+                self.selected = Some(index);
                 self.last_settings = self.settings;
                 self.last_canvas = Some(canvas);
                 self.last_paint = Some(now);
             }
             let mut capture = self.capture.as_mut().filter(|_| sample);
             if let Some(capture) = capture.as_deref_mut() {
-                capture.encode(&mut encoder, &self.base);
+                let index = self.selected.expect("a running feed follows a valid draw");
+                capture.encode(&mut encoder, &self.art[index].base);
                 // The adaptive raster is internal; the feed's scene aspect
                 // must not twitch when rounded texture dimensions change.
-                capture.source_extent = advertised_extent;
+                capture.source_extent = self.feed_extent;
+            }
+            #[cfg(test)]
+            {
+                self.work.submissions += 1;
             }
             self.gpu.queue.submit([encoder.finish()]);
             if draw {
@@ -507,6 +680,15 @@ impl Lamp {
     // The same widgets and persistence for the inline controls and the separate viewport.
     // Return Done to the presenting surface; it must not close the other one.
     fn panel(&mut self, ui: &mut egui::Ui, window: Option<&Window>, full: bool) -> bool {
+        let mut mode = self.playback;
+        ui.label("Playback");
+        ui.horizontal(|ui| {
+            for choice in Mode::ALL {
+                ui.selectable_value(&mut mode, choice, choice.label());
+            }
+        });
+        self.set_playback(mode);
+        ui.separator();
         let previous = self.settings;
         let selection = PRESETS
             .iter()
@@ -576,7 +758,7 @@ impl Lamp {
             .changed()
             && self.save_startup(self.startup.fullscreen_on.clone(), feed)
         {
-            self.feed_wanted = feed;
+            self.set_feed_enabled(feed);
         }
         if let Some(err) = &self.feed_error {
             ui.colored_label(egui::Color32::LIGHT_RED, err);
@@ -742,12 +924,33 @@ impl Lamp {
             ctx.request_repaint_after(wait);
         }
         self.paint_art(&ctx, rect.size(), ctx.pixels_per_point());
-        ui.painter().image(
-            self.artwork,
+        let painter = ui.painter();
+        if let Some(index) = self.selected {
+            let slot = &self.art[index];
+            let [w, h] = slot.frame.as_ref().unwrap().canvas.logical;
+            let original = egui::vec2(w, h);
+            let artwork_rect = if original == rect.size() {
+                rect
+            } else {
+                // A resize may outpace a running draw too. Use the same fit
+                // in both modes so pressing Pause never changes the canvas.
+                painter.rect_filled(rect, 0.0, egui::Color32::BLACK);
+                let scale = (rect.width() / original.x).min(rect.height() / original.y);
+                egui::Rect::from_center_size(rect.center(), scale * original)
+            };
+            painter.image(
+                slot.texture,
+                artwork_rect,
+                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                egui::Color32::WHITE,
+            );
+        } else {
+            painter.rect_filled(rect, 0.0, egui::Color32::BLACK);
+        }
+        painter.add(egui_wgpu::Callback::new_paint_callback(
             rect,
-            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
-            egui::Color32::WHITE,
-        );
+            Composited(self.composited.clone(), self.selected),
+        ));
     }
 }
 

@@ -8,6 +8,7 @@ mod gpu;
 mod headless;
 #[cfg(test)]
 mod optics_tests;
+mod playback;
 mod scene;
 mod solar;
 mod startup;
@@ -24,6 +25,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>
 const HELP: &str = "Corner Lamp — Eddies\n\
   corner-lamp [--feed] [--fullscreen [--display N]] [--solar-location LAT,LON]\n\
   corner-lamp [--feed] --windowed [--solar-location LAT,LON]\n\
+  corner-lamp --playback <running|paused|off|status>  (Windows, live instance)\n\
   corner-lamp --feed-test <port>\n\
   corner-lamp --preview <new.png> [--size 341x1280] [--time 3] [--preset amber] [--saturation 1.0]\n\
   corner-lamp --preview <new.png> --solar-location LAT,LON --solar-at RFC3339 [--size 341x1280] [--time 3] [--saturation 1.0]\n\
@@ -45,6 +47,14 @@ fn run() -> Result<()> {
         [help] if help == "--help" || help == "-h" => {
             println!("{HELP}");
             Ok(())
+        }
+        [option, rest @ ..] if option == "--playback" => {
+            let command = match rest {
+                [value] => value.to_str().and_then(playback::Command::parse),
+                _ => None,
+            }
+            .ok_or("--playback needs one of: running, paused, off, status")?;
+            playback::send(command)
         }
         [option, port] if option == "--feed-test" => {
             let port = port

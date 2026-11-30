@@ -1,4 +1,7 @@
-use std::sync::{Arc, Mutex, Weak};
+use std::{
+    sync::{Arc, Mutex, Weak, mpsc},
+    time::Instant,
+};
 
 use eframe::egui::{self, ViewportCommand as Cmd, ViewportId};
 use windows_sys::Win32::{
@@ -16,7 +19,10 @@ use winit::{
 };
 
 use super::{Desktop, Request, Session, Signal, desktop};
-use crate::window::{Lamp, tray::Tray};
+use crate::{
+    playback,
+    window::{Lamp, tray::Tray},
+};
 
 const TITLE: &str = "Corner Lamp Preferences";
 
@@ -24,6 +30,8 @@ pub(in crate::window) struct DesktopApp {
     state: Arc<Mutex<State>>,
     request: Signal,
     tray: Option<Tray>,
+    playback_server: Option<playback::Server>,
+    playback_requests: mpsc::Receiver<playback::Request>,
 }
 
 struct State {
@@ -41,6 +49,14 @@ impl DesktopApp {
                 None // Ctrl+, is still available if the notification area cannot start.
             }
         };
+        let (tx, playback_requests) = mpsc::sync_channel(1);
+        let playback_server = match playback::Server::start(ctx.clone(), tx) {
+            Ok(server) => Some(server),
+            Err(err) => {
+                eprintln!("Corner Lamp playback command endpoint: {err}");
+                None // A second window still has its own controls, not a second endpoint.
+            }
+        };
         Self {
             state: Arc::new(Mutex::new(State {
                 lamp,
@@ -48,6 +64,8 @@ impl DesktopApp {
             })),
             request,
             tray,
+            playback_server,
+            playback_requests,
         }
     }
 }
@@ -119,16 +137,35 @@ impl eframe::App for DesktopApp {
     }
 
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        let mut state = self.state.lock().unwrap();
+        if let Ok(request) = self.playback_requests.try_recv() {
+            let before = state.lamp.playback;
+            request.apply(|command| {
+                if let playback::Command::Set(mode) = command {
+                    state.lamp.set_playback(mode);
+                }
+                state.lamp.playback
+            });
+            if before != state.lamp.playback
+                && let Some(generation) = state.session.active()
+            {
+                ctx.request_repaint_of(viewport_id(generation));
+            }
+        }
+        // A CLI Off or a change in the already-open child can be accepted on a
+        // logic-only turn. Do not require a drawable root to send the black frame.
+        if let Err(err) = state.lamp.service_black_feed(ctx) {
+            state.lamp.feed_failed(err);
+        }
         let Some(window) = frame
             .winit_window()
             .filter(|w| w.is_minimized() == Some(true))
         else {
             return;
         };
-        let mut state = self.state.lock().unwrap();
         // Keep the existing persistence debounce alive if a user minimizes the
         // artwork while the already-open Preferences surface is still in use.
-        if let Some(wait) = state.lamp.appearance.tick(std::time::Instant::now()) {
+        if let Some(wait) = state.lamp.appearance.tick(Instant::now()) {
             ctx.request_repaint_after(wait);
         }
         if let Some(generation) = state.session.active()
@@ -141,6 +178,7 @@ impl eframe::App for DesktopApp {
     }
 
     fn on_exit(&mut self) {
+        drop(self.playback_server.take());
         drop(self.tray.take());
         self.state.lock().unwrap().lamp.appearance.flush();
     }

@@ -40,6 +40,10 @@ impl Publisher {
         })
     }
 
+    pub fn publish_black(&mut self, source_extent: [u32; 2]) -> Result<bool> {
+        self.publish(&[0; RGB_BYTES], source_extent)
+    }
+
     pub fn publish(&mut self, rgb: &[u8], source_extent: [u32; 2]) -> Result<bool> {
         if !self.delay().is_zero() {
             return Ok(false);

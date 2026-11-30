@@ -133,7 +133,7 @@ pub struct Uniforms {
 #[derive(Clone, Copy, PartialEq)]
 pub struct Canvas {
     pub raster: [u32; 2],
-    logical: [f32; 2],
+    pub(crate) logical: [f32; 2],
 }
 
 impl Canvas {

@@ -120,7 +120,10 @@ fn separate_panel_edits_the_live_lamp_without_painting_or_closing_its_inline_con
         modifiers: egui::Modifiers::NONE,
     };
     let (first, _) = frame(vec![]);
-    let follow = label(&first.shapes, "Follow local time (fixed hours)");
+    let pause = label(&first.shapes, "Paused");
+    frame(vec![egui::Event::PointerMoved(pause), pointer(pause, true)]);
+    let (paused, _) = frame(vec![pointer(pause, false)]);
+    let follow = label(&paused.shapes, "Follow local time (fixed hours)");
     frame(vec![
         egui::Event::PointerMoved(follow),
         pointer(follow, true),
@@ -143,6 +146,7 @@ fn separate_panel_edits_the_live_lamp_without_painting_or_closing_its_inline_con
         "the same persistence owner must get the edit"
     );
     assert!(lamp.controls);
+    assert_eq!(lamp.playback, Mode::Paused);
     assert_eq!(lamp.clock, START_TIME);
     assert!(lamp.last_paint.is_none());
     assert!(lamp.capture.is_none() && lamp.publisher.is_none());
@@ -268,7 +272,10 @@ fn native_controls_change_presentation_without_changing_the_live_feed() {
         lamp.next_animation = Some(now);
         composite(&mut lamp, &ctx, &target, 5.0 + 0.1 * f64::from(i), vec![]);
     }
-    assert_eq!(lamp.base.target.size, [256, 960]);
+    assert_eq!(
+        lamp.art[lamp.selected.unwrap()].base.target.size,
+        [256, 960]
+    );
     lamp.settings.motion = 0.0;
     let delay = lamp.publisher.as_ref().unwrap().delay();
     if !delay.is_zero() {
@@ -280,6 +287,231 @@ fn native_controls_change_presentation_without_changing_the_live_feed() {
     assert!(packet_pixels(&listener).iter().any(|&byte| byte > 170));
 }
 
+#[test]
+fn pause_keeps_the_last_composited_pixels_not_an_unpresented_draw() {
+    let ctx = egui::Context::default();
+    let mut lamp = fixture_lamp(&ctx);
+    let size = [300, 560];
+    let target = Target::new(
+        &lamp.gpu.device,
+        "paused reference",
+        size,
+        wgpu::TextureUsages::COPY_SRC,
+    );
+    let original = composite(&mut lamp, &ctx, &target, 0.0, vec![]);
+    let original_slot = lamp.composited_art().unwrap();
+    let original_clock = lamp.clock;
+    let now = Instant::now();
+    lamp.last_paint = Some(now - Duration::from_millis(33));
+    lamp.last_animation_attempt = lamp.last_paint;
+    lamp.next_animation = Some(now);
+    // Actual egui producer + GPU submission; deliberately omit the surface
+    // paint, as eframe does if there was no drawable swapchain image.
+    root_pass(&mut lamp, &ctx, size, 1.0, vec![]);
+    assert_ne!(lamp.selected, Some(original_slot));
+    assert_eq!(lamp.composited_art(), Some(original_slot));
+    assert!(lamp.clock > original_clock);
+    assert_eq!(lamp.work.submissions, 2);
+    assert_eq!(lamp.work.pacing_observations, 1);
+    let before = lamp.work;
+
+    lamp.set_playback(Mode::Paused);
+    assert_eq!(lamp.clock, original_clock);
+    lamp.settings.follow_time = true;
+    lamp.settings.saturation = 1.6;
+    for frame in 2..6 {
+        assert_eq!(
+            composite(&mut lamp, &ctx, &target, f64::from(frame), vec![]),
+            original
+        );
+    }
+    assert_eq!(lamp.work, before, "paused root ran lamp GPU or pacing work");
+    assert_eq!(lamp.clock, original_clock);
+    assert!(lamp.next_animation.is_none() && lamp.last_animation_attempt.is_none());
+    let idle = root_pass(&mut lamp, &ctx, size, 7.0, vec![]);
+    assert_eq!(
+        idle.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+        Duration::MAX
+    );
+
+    let wider = Target::new(
+        &lamp.gpu.device,
+        "paused resize",
+        [440, size[1]],
+        wgpu::TextureUsages::COPY_SRC,
+    );
+    let resized = composite(&mut lamp, &ctx, &wider, 8.0, vec![]);
+    assert_eq!(lamp.work, before);
+    let width = wider.size[0] as usize;
+    let border = (width - size[0] as usize) / 2;
+    for (row, expected) in resized
+        .chunks_exact(3 * width)
+        .zip(original.chunks_exact(3 * size[0] as usize))
+    {
+        assert!(row[..3 * border].iter().all(|&v| v == 0));
+        assert_eq!(&row[3 * border..3 * border + expected.len()], expected);
+        assert!(row[3 * border + expected.len()..].iter().all(|&v| v == 0));
+    }
+
+    lamp.set_playback(Mode::Running);
+    let resumed = composite(&mut lamp, &ctx, &target, 3600.0, vec![]);
+    assert_ne!(
+        resumed, original,
+        "deferred appearance must apply when running"
+    );
+    assert_eq!(
+        lamp.clock, original_clock,
+        "first resumed frame may not catch up"
+    );
+    assert_eq!(lamp.work.submissions, before.submissions + 1);
+    assert_eq!(lamp.work.pacing_observations, before.pacing_observations);
+    assert!(lamp.next_animation.is_some());
+}
+
+#[test]
+fn off_blacks_only_the_lamp_and_emits_one_rate_limited_cpu_feed_frame() {
+    let ctx = egui::Context::default();
+    let mut lamp = fixture_lamp(&ctx);
+    let listener = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener
+        .set_read_timeout(Some(Duration::from_millis(400)))
+        .unwrap();
+    lamp.publisher = Some(feed::Publisher::new(listener.local_addr().unwrap().port()).unwrap());
+    lamp.set_feed_enabled(true);
+    let size = [240, 360];
+    let target = Target::new(
+        &lamp.gpu.device,
+        "off reference",
+        size,
+        wgpu::TextureUsages::COPY_SRC,
+    );
+    let scene = composite(&mut lamp, &ctx, &target, 0.0, vec![]);
+    assert!(scene.iter().any(|&v| v != 0));
+    let extent = render_size(egui::vec2(size[0] as f32, size[1] as f32), 1.0);
+    assert!(
+        packet_pixels_with_extent(&listener, extent)
+            .iter()
+            .any(|&v| v != 0)
+    );
+    let receive_none = || {
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.recv(&mut [0; 8000]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        listener.set_nonblocking(false).unwrap();
+    };
+    let wait_until_due = |lamp: &Lamp| {
+        let timer = crate::test_timer::Timer::new().unwrap();
+        let delay = lamp.publisher.as_ref().unwrap().delay();
+        if !delay.is_zero() {
+            timer.wait(delay).unwrap();
+        }
+    };
+    wait_until_due(&lamp);
+    lamp.next_animation = Some(Instant::now());
+    root_pass(&mut lamp, &ctx, size, 1.0, vec![]);
+    assert!(
+        lamp.capture.as_ref().unwrap().readback.pending(),
+        "witness the colorful, unaccepted GPU readback"
+    );
+    lamp.set_playback(Mode::Paused);
+    let before = lamp.work;
+    assert_eq!(composite(&mut lamp, &ctx, &target, 2.0, vec![]), scene);
+    assert!(lamp.capture.is_none());
+    assert_eq!(lamp.work, before);
+    receive_none();
+
+    // Occupy the existing sender budget independently; the real Off consumer
+    // must keep one pending frame rather than bypass the limiter.
+    assert!(
+        lamp.publisher
+            .as_mut()
+            .unwrap()
+            .publish(&vec![120; 64 * 40 * 3], extent)
+            .unwrap()
+    );
+    assert!(
+        packet_pixels_with_extent(&listener, extent)
+            .iter()
+            .all(|&v| v == 120)
+    );
+    lamp.set_playback(Mode::Off);
+    root_pass(&mut lamp, &ctx, size, 3.0, vec![]);
+    assert!(lamp.black_pending);
+    receive_none();
+    wait_until_due(&lamp);
+    let black = composite(&mut lamp, &ctx, &target, 4.0, vec![]);
+    assert!(black.iter().all(|&v| v == 0));
+    assert!(
+        packet_pixels_with_extent(&listener, extent)
+            .iter()
+            .all(|&v| v == 0)
+    );
+    for frame in 5..9 {
+        lamp.set_playback(Mode::Off); // Idempotent even when the caller retries.
+        assert_eq!(
+            composite(&mut lamp, &ctx, &target, f64::from(frame), vec![]),
+            black
+        );
+    }
+    assert_eq!(lamp.work, before);
+    assert!(lamp.capture.is_none() && !lamp.black_pending);
+    wait_until_due(&lamp);
+    let idle = root_pass(&mut lamp, &ctx, size, 8.5, vec![]);
+    assert_eq!(
+        idle.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+        Duration::MAX
+    );
+    assert_eq!(lamp.work, before);
+    receive_none();
+
+    lamp.set_feed_enabled(false);
+    lamp.set_feed_enabled(true);
+    wait_until_due(&lamp);
+    assert_eq!(composite(&mut lamp, &ctx, &target, 9.0, vec![]), black);
+    assert!(
+        packet_pixels_with_extent(&listener, extent)
+            .iter()
+            .all(|&v| v == 0)
+    );
+    lamp.set_playback(Mode::Paused);
+    assert_eq!(composite(&mut lamp, &ctx, &target, 10.0, vec![]), black);
+    assert_eq!(lamp.work, before);
+    receive_none();
+
+    wait_until_due(&lamp);
+    lamp.set_playback(Mode::Running);
+    let resumed = composite(&mut lamp, &ctx, &target, 11.0, vec![]);
+    assert_eq!(resumed, scene);
+    assert!(
+        packet_pixels_with_extent(&listener, extent)
+            .iter()
+            .any(|&v| v != 0)
+    );
+}
+
+fn root_pass(
+    lamp: &mut Lamp,
+    ctx: &egui::Context,
+    size: [u32; 2],
+    time: f64,
+    events: Vec<egui::Event>,
+) -> egui::FullOutput {
+    ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(size[0] as f32, size[1] as f32),
+            )),
+            time: Some(time),
+            events,
+            ..Default::default()
+        },
+        |ui| lamp.show(ui, None),
+    )
+}
+
 fn composite(
     lamp: &mut Lamp,
     ctx: &egui::Context,
@@ -287,27 +519,21 @@ fn composite(
     time: f64,
     events: Vec<egui::Event>,
 ) -> Vec<u8> {
-    let rect = egui::Rect::from_min_size(
-        egui::Pos2::ZERO,
-        egui::vec2(SCREEN[0] as f32, SCREEN[1] as f32),
-    );
-    let mut output = ctx.run_ui(
-        egui::RawInput {
-            screen_rect: Some(rect),
-            time: Some(time),
-            events,
-            ..Default::default()
-        },
-        |ui| lamp.show(ui, None),
-    );
+    let mut output = root_pass(lamp, ctx, target.size, time, events);
     let jobs = ctx.tessellate(output.shapes, output.pixels_per_point);
-    if !lamp.controls {
-        assert_eq!(jobs.len(), 1, "only the artwork should be painted at idle");
+    if !lamp.controls
+        && lamp.playback == Mode::Running
+        && lamp.selected.is_some_and(|index| {
+            lamp.art[index].frame.as_ref().unwrap().canvas.logical
+                == target.size.map(|side| side as f32)
+        })
+    {
+        assert_eq!(jobs.len(), 2, "only artwork and its compositor marker");
         assert!(matches!(&jobs[0].primitive,
-            egui::epaint::Primitive::Mesh(mesh) if mesh.texture_id == lamp.artwork));
+            egui::epaint::Primitive::Mesh(mesh) if mesh.texture_id == lamp.art[lamp.selected.unwrap()].texture));
     }
     let screen = egui_wgpu::ScreenDescriptor {
-        size_in_pixels: SCREEN,
+        size_in_pixels: target.size,
         pixels_per_point: output.pixels_per_point,
     };
     let Gpu { device, queue, .. } = &lamp.gpu;
@@ -341,7 +567,7 @@ fn composite(
     }
     output.textures_delta.clear();
     drop(renderer);
-    let mut staging = Readback::new(device, SCREEN);
+    let mut staging = Readback::new(device, target.size);
     staging.copy(&mut encoder, target);
     let submission = queue.submit(callbacks.into_iter().chain([encoder.finish()]));
     staging.begin();
@@ -351,11 +577,15 @@ fn composite(
 }
 
 fn packet_pixels(socket: &UdpSocket) -> Vec<u8> {
+    let source = render_size(egui::vec2(SCREEN[0] as f32, SCREEN[1] as f32), 1.0);
+    packet_pixels_with_extent(socket, source)
+}
+
+fn packet_pixels_with_extent(socket: &UdpSocket, source: [u32; 2]) -> Vec<u8> {
     let mut packet = [0; 8000];
     let n = socket.recv(&mut packet).unwrap();
     assert_eq!(n, 7700);
     assert_eq!(&packet[..4], b"CLF2");
-    let source = render_size(egui::vec2(SCREEN[0] as f32, SCREEN[1] as f32), 1.0);
     assert_eq!(
         u32::from_le_bytes(packet[12..16].try_into().unwrap()),
         source[0]

@@ -5,8 +5,11 @@ use bytemuck::{Pod, Zeroable};
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 pub struct Flow {
-    pub bounds: [f32; 4],  // center x, y; half-width, half-height
-    pub contour: [f32; 4], // lean (world units for tethers), crook, flare, waist
+    pub bounds: [f32; 4], // center x, y; half-width scale, half-height
+    // Blob: relative lean, crook, flare, waist.
+    // Tether: world lean, pinch fraction, cap padding, world waist offset.
+    // Split half: world lean, signed tip direction (±2), cap padding, unused.
+    pub contour: [f32; 4],
 }
 
 #[cfg(test)]
@@ -27,9 +30,11 @@ impl Flow {
     }
 }
 
-// Two reservoirs, four parcels and their capillary tethers, and the bounded
-// ejecta slots. Keep in sync with WGSL.
+// Two reservoirs, four parcels, the head and source sides of each tether,
+// and bounded ejecta. Keep in sync with WGSL.
 pub const PARCELS: usize = 4;
 pub const SATELLITES: usize = 3;
-pub const SATELLITE_START: usize = 2 + PARCELS * 2;
+pub const TETHER_START: usize = 2 + PARCELS;
+pub const SOURCE_HALF_START: usize = TETHER_START + PARCELS;
+pub const SATELLITE_START: usize = SOURCE_HALF_START + PARCELS;
 pub const COUNT: usize = SATELLITE_START + SATELLITES;

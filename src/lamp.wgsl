@@ -2,12 +2,12 @@
 // The target stores display-encoded RGB, just like the approved WebGL canvas.
 struct Flow {
     bounds: vec4f,  // world x, y, half-width, half-height
-    contour: vec4f, // lean, crook, flare, waist
+    contour: vec4f, // blob warp or tether profile (see flow.rs)
 };
 
-const FLOW_COUNT = 13u;
+const FLOW_COUNT = 17u;
 const TETHER_START = 6u;
-const TETHER_END = 10u;
+const TETHER_END = 14u;
 
 struct Scene {
     viewport: vec4f,
@@ -51,6 +51,52 @@ fn flow_distance(delta: vec2f, size: vec2f, c: vec4f) -> f32 {
     return (r - 1.0) * max(.0001, r) / max(.0001, metric);
 }
 
+// A concave neck between two bearings, with short rounded ends buried in
+// the masses. Neither the signed depth nor the halo uses the ellipse metric.
+// Return signed distance and the local half-width used for emission.
+fn tether_profile(delta: vec2f, size: vec2f, c: vec4f, waist_width: f32) -> vec2f {
+    let span = max(.0001, size.y - c.z);
+    let t = clamp(delta.y / span, -1.0, 1.0);
+    let t2 = t * t;
+    let spine = c.x * t * (1.5 - .5 * t2);
+    let waist = clamp(c.w / span, -.83, .83);
+    let run = select(1.0 - waist, 1.0 + waist, t < waist);
+    let u = (t - waist) / run;
+    let u2 = sq(u);
+    let shoulder = 1.77 * size.x - waist_width;
+    let width = waist_width + shoulder * u2 * (2.0 - u2);
+    let across = delta.x - spine;
+    let excess = max(0.0, abs(delta.y) - span);
+    // Both side tangents flatten at the caps. Use a world-space axial
+    // distance there, never an extrapolation of the thin sides.
+    let cap = min(width, c.z);
+    let axial = excess * (width / max(.0001, cap));
+    let side = clamp(across / max(.0001, width), -1.0, 1.0);
+    let slope = (1.5 * c.x * (1.0 - t2)
+        + side * 4.0 * shoulder * u * (1.0 - u2) / run) / span;
+    let side_distance = length(vec2f(across, axial)) - width;
+    // Correct the normal near the contour only. A short recoiling neck can
+    // have a steep shoulder; applying its local slope in open liquid makes
+    // far-away pixels look adjacent and falsely joins them to a body.
+    let normal_scale = inverseSqrt(1.0 + sq(clamp(slope, -1.0, 1.0)));
+    let distance = side_distance * mix(normal_scale, 1.0, smoothstep(.01, .08, side_distance));
+    return vec2f(distance, width);
+}
+
+// Once severed, each half has one buried bearing and one pointed tip. The
+// tip has no bulb or cap that could travel with the wrong mass.
+fn recoil_profile(delta: vec2f, size: vec2f, c: vec4f) -> vec2f {
+    let span = max(.0001, size.y - c.z);
+    let toward_tip = delta.y * sign(c.y);
+    let u = sat(.5 + .5 * toward_tip / span);
+    let spine = c.x * (2.0 * smoothstep(0.0, 1.0, u) - 1.0) * sign(c.y);
+    let width = size.x * sq(1.0 - sq(u));
+    let root_axial = max(0.0, -toward_tip - span) * max(1.0, size.x / max(.0001, c.z));
+    let tip_axial = max(0.0, toward_tip - span);
+    let distance = length(vec2f(delta.x - spine, root_axial + tip_axial)) - width;
+    return vec2f(distance, width);
+}
+
 struct Wax {
     distance: f32,
     radiance: vec3f,
@@ -72,18 +118,35 @@ fn liquid_wax(p: vec2f, pitch: vec2f, scatter: bool) -> Wax {
         if (size.x <= 0.0 || size.y <= 0.0) { continue; }
         let delta = p - body.bounds.xy;
         // The contour and its soft support travel independently of the crop.
-        var contour = body.contour;
-        if (i >= TETHER_START && i < TETHER_END) { contour.x /= size.x; }
-        let limits = vec2f((2.12 + abs(contour.x)) * size.x, size.y);
+        let contour = body.contour;
+        let tether = i >= TETHER_START && i < TETHER_END;
+        let recoil = tether && abs(contour.y) > 1.0;
+        let lean = select(abs(contour.x) * size.x, abs(contour.x), tether);
+        let limits = vec2f(2.12 * size.x + lean, size.y);
         let outside = max(abs(delta.x) - limits.x, abs(delta.y) - limits.y);
         if (outside > select(.12, .75, scatter)) { continue; }
-        // A vanishingly thin ellipse can have an arbitrarily deep sampled
-        // centerline even when its cross-section has no pixel coverage.
-        // Fade it out of the field, including contact, before it aliases.
-        let footprint = min(size.x / pitch.x, size.y / pitch.y);
+        // Fade the pinched waist out of the field, including contact, before
+        // its cross-section disappears into a single sampled column.
+        let waist_width = size.x * select(1.0, .72 * (1.0 - contour.y), tether && !recoil);
+        let footprint = min(waist_width / pitch.x, size.y / pitch.y);
         let coverage = smoothstep(.12, .92, footprint);
         if (coverage <= 0.0) { continue; }
-        var d = flow_distance(delta, size, contour);
+        var d: f32;
+        var emission = 1.0;
+        if (tether) {
+            var profile: vec2f;
+            if (recoil) {
+                profile = recoil_profile(delta, size, contour);
+            } else {
+                profile = tether_profile(delta, size, contour, waist_width);
+            }
+            d = profile.x;
+            // A long filament is not a large emitter. Scale both halo widths
+            // and brightness with its local cross-section, not its length.
+            emission = smoothstep(.004, .065, profile.y);
+        } else {
+            d = flow_distance(delta, size, contour);
+        }
         if (coverage < 1.0) {
             d = mix(max(d, -min(size.x, size.y)), d, coverage) + (1.0 - coverage) * .19;
         }
@@ -96,8 +159,10 @@ fn liquid_wax(p: vec2f, pitch: vec2f, scatter: bool) -> Wax {
             let glow_color = mix(dye, vec3f(.99, .39, .235), .10);
             // A close halo hugs the actual silhouette. A wider, softer lobe
             // falls into the surrounding liquid; emitters add in open space.
-            let energy = .252 * soft(gap, .138) + .071 * soft(gap, .315);
-            radiance += glow_color * energy * taper * coverage * smoothstep(.015, .14, sqrt(size.x * size.y));
+            let spread = select(1.0, mix(.30, 1.0, emission), tether);
+            let energy = .252 * soft(gap, .138 * spread) + .071 * soft(gap, .315 * spread);
+            let strength = select(smoothstep(.015, .14, sqrt(size.x * size.y)), emission, tether);
+            radiance += glow_color * energy * taper * coverage * strength;
         }
     }
     // A symmetric contact blend closes the neck between approaching shapes.

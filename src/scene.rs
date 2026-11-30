@@ -52,10 +52,12 @@ pub const DEFAULT_SATURATION: f32 = 1.0;
 pub const MAX_SATURATION: f32 = 1.8;
 pub const DEFAULT_GLOW: f32 = 1.12;
 
-const NIGHT: (Colors, f32) = ([0x2a6dff, 0x234fe9, 0x3823ce, 0x0b1647], 0.61);
-const DAWN: (Colors, f32) = ([0xff932b, 0xd286ff, 0x3977ff, 0x302161], 0.88);
-const DAY: (Colors, f32) = ([0xc4f03e, 0x30d854, 0x0bbf80, 0x103b2d], 1.0);
-const DUSK: (Colors, f32) = ([0xffd12c, 0xfa279e, 0x831af2, 0x39134c], 0.93);
+// Bottom wax, transition wax, top wax and glass. The glass stays darker than
+// the wax even where neighboring hues overlap as the palette turns.
+const NIGHT: (Colors, f32) = ([0x27e5ff, 0x2c7dff, 0x2338d7, 0x72248f], 0.64);
+const DAWN: (Colors, f32) = ([0xff782e, 0xc288fa, 0x42bbff, 0xaa3f71], 0.90);
+const DAY: (Colors, f32) = ([0x9dff32, 0x53eb3c, 0x19d68e, 0x89620d], 1.0);
+const DUSK: (Colors, f32) = ([0xff8920, 0xfa279e, 0x831af2, 0x823022], 0.93);
 
 pub fn solar_palette(day: SolarDay, at: f64, intensity: f32) -> ([[f32; 4]; 4], f32) {
     let stops = day.stops();
@@ -77,27 +79,28 @@ pub fn solar_palette(day: SolarDay, at: f64, intensity: f32) -> ([[f32; 4]; 4], 
     (blend, intensity * (l0 + (l1 - l0) * t))
 }
 
+fn hsv([r, g, b, _]: [f32; 4]) -> [f32; 3] {
+    let top = r.max(g).max(b);
+    let span = top - r.min(g).min(b);
+    let hue = if span == 0.0 {
+        0.0
+    } else if top == r {
+        (g - b) / span
+    } else if top == g {
+        2.0 + (b - r) / span
+    } else {
+        4.0 + (r - g) / span
+    };
+    [
+        hue.rem_euclid(6.0),
+        if top == 0.0 { 0.0 } else { span / top },
+        top,
+    ]
+}
+
 fn blend_hue(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
     // Follow the short hue arc for each wax/glass role; an RGB crossfade across
     // opposing colors would desaturate the wax in the middle of a long fade.
-    let hsv = |[r, g, b, _]: [f32; 4]| {
-        let top = r.max(g).max(b);
-        let span = top - r.min(g).min(b);
-        let hue = if span == 0.0 {
-            0.0
-        } else if top == r {
-            (g - b) / span
-        } else if top == g {
-            2.0 + (b - r) / span
-        } else {
-            4.0 + (r - g) / span
-        };
-        [
-            hue.rem_euclid(6.0),
-            if top == 0.0 { 0.0 } else { span / top },
-            top,
-        ]
-    };
     let [ha, sa, va] = hsv(a);
     let [hb, sb, vb] = hsv(b);
     let step = (hb - ha + 3.0).rem_euclid(6.0) - 3.0;
@@ -124,7 +127,7 @@ pub struct Uniforms {
     pub colors: [[f32; 4]; 4],
     pub bubbles: [[f32; 4]; 26], // world x, y, radius, signed horizontal shear
     pub currents: [Flow; flow::COUNT],
-    grade: [f32; 4], // saturation; reserved lanes
+    grade: [f32; 4], // saturation, separate solar glass; reserved lanes
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -156,6 +159,11 @@ pub fn colors(packed: Colors) -> [[f32; 4]; 4] {
 impl Uniforms {
     pub fn with_saturation(mut self, saturation: f32) -> Self {
         self.grade[0] = saturation;
+        self
+    }
+
+    pub fn with_solar_glass(mut self) -> Self {
+        self.grade[1] = 1.0;
         self
     }
 
@@ -491,6 +499,23 @@ mod tests {
                 let hi = rgb[0].max(rgb[1]).max(rgb[2]);
                 assert!(lo / hi < 0.66 && hi > 0.7, "washed out wax: {rgb:?}");
             }
+        }
+    }
+
+    #[test]
+    fn solar_wax_ends_and_glass_stay_distinct_throughout_the_day() {
+        let hue_gap = |a: f32, b: f32| ((a - b + 3.0).rem_euclid(6.0) - 3.0).abs();
+        for (palette, _) in [NIGHT, DAWN, DAY, DUSK] {
+            let [bottom, _, top, glass] = colors(palette).map(hsv);
+            assert!(hue_gap(bottom[0], top[0]) >= 0.7);
+            assert!(hue_gap(bottom[0], glass[0]) >= 0.3);
+            assert!(hue_gap(top[0], glass[0]) >= 0.7);
+        }
+        for minute in 0..=1440 {
+            let (roles, _) = solar_palette(SolarDay::FIXED_LOCAL, f64::from(minute * 60), 0.82);
+            let [bottom, _, top, glass] = roles.map(hsv);
+            assert!(bottom[1] >= 0.5 && top[1] >= 0.5 && glass[1] >= 0.6);
+            assert!(bottom[2].min(top[2]) - glass[2] >= 0.25);
         }
     }
 }

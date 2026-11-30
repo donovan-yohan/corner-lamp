@@ -17,7 +17,9 @@ Get-Content .\lamp-out.txt, .\lamp-error.txt
 $lamp.ExitCode
 ```
 
-With Corner Lamp focused, press `Ctrl+,` on Windows or `Cmd+,` on macOS to toggle controls. There is no button over the lamp. Choose a display while windowed and use **Save selected display for full screen** to launch there next time. **Start windowed instead** clears the saved display. If the saved display is unavailable, the lamp opens in a window. `--windowed` and `--fullscreen [--display N]` override placement for one launch; the numbered list in controls uses the same order as `--display N`. `F11` toggles full screen; `Esc` closes controls and leaves full screen. The palette, follow mode, intensity, glow and motion save automatically. Display placement and the Desktop Ambient feed retain their existing settings.
+On Windows, right-click **Corner Lamp** in the notification area (check the hidden-icons overflow if needed) and choose **Preferences…**. This opens a separate desktop window without selecting the lamp on the HYTE screen. It prefers a regular desktop monitor over a narrow portrait display or the active fullscreen lamp display. **Done** and the title-bar **×** close only Preferences; choose **Preferences…** again to reopen it or bring the existing window forward. Both surfaces edit the same settings. The lamp window must still be running; if you explicitly minimize the lamp before opening Preferences, restore the lamp window first.
+
+With Corner Lamp focused, press `Ctrl+,` on Windows or `Cmd+,` on macOS to toggle the inline controls. There is no button over the lamp. Choose a display while windowed and use **Save selected display for full screen** to launch there next time. **Start windowed instead** clears the saved display. If the saved display is unavailable, the lamp opens in a window. `--windowed` and `--fullscreen [--display N]` override placement for one launch; the numbered list in controls uses the same order as `--display N`. `F11` toggles full screen; `Esc` closes controls and leaves full screen. The palette, follow mode, intensity, glow and motion save automatically. Display placement and the Desktop Ambient feed retain their existing settings.
 
 The viewport is the tank, with no drawn bottle or cap. The base and crown hold wax between bursts. In the portrait target, resizing changes travel room without stretching the bulbs; very small logical windows reduce the shapes isotropically so they remain readable. Display scaling changes raster density, not logical geometry.
 
@@ -39,10 +41,10 @@ The Rust motion model circulates a conserved wax budget between two reservoirs. 
 
 **Follow the sun** is an opt-in, standalone mode. It uses a city-level latitude and longitude to estimate sunrise and sunset on the device. There are no API requests, location permissions, or Aether dependencies. The lamp and its Desktop Ambient feed get the same palette.
 
-- **Sunrise:** orange, lilac, and bright blue.
-- **Day:** lime, leaf green, and jade.
-- **Sunset:** gold, magenta, and purple.
-- **Night:** lower-intensity cobalt and indigo.
+- **Sunrise:** orange wax below, sky-blue wax above, with rose-pink glass.
+- **Day:** yellow-green and jade wax with dark mustard-yellow glass.
+- **Sunset:** orange, magenta and violet wax with dark red-orange glass.
+- **Night:** cyan wax below, deep blue wax above, with purple glass at a lower light level.
 
 The sunrise and sunset palettes peak at the calculated events. Each eases in and out over 90 minutes on either side, shortened on unusually short days or nights. Hue blends take the short path around the color wheel so the wax stays saturated. The motion speed and saved display do not change. Calculations use UTC and a location-based solar date, not the computer's time zone. They are approximate and do not model local terrain or clouds.
 

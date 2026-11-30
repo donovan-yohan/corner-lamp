@@ -35,9 +35,7 @@ fn dpi_and_render_caps_change_sampling_not_lamp_geometry() {
     );
 }
 
-#[test]
-fn native_controls_change_presentation_without_changing_the_live_feed() {
-    let ctx = egui::Context::default();
+fn fixture_lamp(ctx: &egui::Context) -> Lamp {
     let instance = gpu::instance();
     let adapter = Gpu::adapter(&instance, None).unwrap();
     let (device, queue) =
@@ -64,7 +62,96 @@ fn native_controls_change_presentation_without_changing_the_live_feed() {
             desired_maximum_frame_latency: None,
         },
     };
-    let mut lamp = Lamp::new(state, &ctx, Launch::default()).unwrap();
+    Lamp::new(state, ctx, Launch::default()).unwrap()
+}
+
+#[test]
+fn separate_panel_edits_the_live_lamp_without_painting_or_closing_its_inline_controls() {
+    let ctx = egui::Context::default();
+    let mut lamp = fixture_lamp(&ctx);
+    let start = Instant::now();
+    // Inline controls may independently be open. Neither editing nor Done on
+    // the Preferences surface should reset the artwork or close those controls.
+    lamp.controls = true;
+    let before = lamp.settings;
+    let preferences = egui::ViewportId::from_hash_of("preferences-test");
+    let mut frame = |events: Vec<egui::Event>| {
+        let mut done = false;
+        let mut raw = egui::RawInput {
+            viewport_id: preferences,
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(440.0, 480.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        raw.viewports.insert(
+            preferences,
+            egui::ViewportInfo {
+                parent: Some(egui::ViewportId::ROOT),
+                ..Default::default()
+            },
+        );
+        let mut output = ctx.run_ui(raw, |ui| done = lamp.preferences_panel(ui, None));
+        // This fixture inspects UI geometry; it doesn't submit font textures.
+        output.textures_delta.clear();
+        (output, done)
+    };
+    fn label(shapes: &[egui::epaint::ClippedShape], name: &str) -> egui::Pos2 {
+        fn find(shape: &egui::Shape, name: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text() == name => {
+                    Some(text.pos + text.galley.rect.center().to_vec2())
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| find(shape, name)),
+                _ => None,
+            }
+        }
+        shapes
+            .iter()
+            .find_map(|shape| find(&shape.shape, name))
+            .unwrap_or_else(|| panic!("missing Preferences label: {name}"))
+    }
+    let pointer = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let (first, _) = frame(vec![]);
+    let follow = label(&first.shapes, "Follow local time (fixed hours)");
+    frame(vec![
+        egui::Event::PointerMoved(follow),
+        pointer(follow, true),
+    ]);
+    let (edited, done) = frame(vec![pointer(follow, false)]);
+    assert!(!done);
+    let pos = label(&edited.shapes, "Done");
+    frame(vec![egui::Event::PointerMoved(pos), pointer(pos, true)]);
+    assert!(frame(vec![pointer(pos, false)]).1);
+
+    assert!(
+        lamp.settings
+            == Settings {
+                follow_time: true,
+                ..before
+            }
+    );
+    assert!(
+        lamp.appearance.tick(start).is_some(),
+        "the same persistence owner must get the edit"
+    );
+    assert!(lamp.controls);
+    assert_eq!(lamp.clock, START_TIME);
+    assert!(lamp.last_paint.is_none());
+    assert!(lamp.capture.is_none() && lamp.publisher.is_none());
+}
+
+#[test]
+fn native_controls_change_presentation_without_changing_the_live_feed() {
+    let ctx = egui::Context::default();
+    let mut lamp = fixture_lamp(&ctx);
     lamp.settings.motion = 0.0;
     let logical = egui::vec2(SCREEN[0] as f32, SCREEN[1] as f32);
     let scene = lamp.settings.uniforms(

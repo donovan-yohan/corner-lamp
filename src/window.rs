@@ -8,6 +8,10 @@ use std::{
 
 mod appearance;
 mod pacing;
+#[cfg(any(target_os = "windows", test))]
+mod preferences;
+#[cfg(target_os = "windows")]
+mod tray;
 
 use appearance::Appearance;
 use chrono::Timelike;
@@ -103,6 +107,8 @@ pub fn launch(launch: Launch) -> Result<()> {
                 Appearance::load(solar_location.is_some(), solar_override);
             lamp.solar_clock = solar::Clock::new(solar_location);
             lamp.solar_error = solar_error;
+            #[cfg(target_os = "windows")]
+            let lamp = preferences::DesktopApp::new(lamp, &cc.egui_ctx);
             Ok(Box::new(lamp))
         }),
     )
@@ -151,8 +157,14 @@ impl Settings {
         } else {
             (scene::colors(self.palette), self.intensity)
         };
-        Uniforms::with_timeline(canvas, clock, colors, intensity, self.glow, timeline)
-            .with_saturation(self.saturation)
+        let uniforms =
+            Uniforms::with_timeline(canvas, clock, colors, intensity, self.glow, timeline)
+                .with_saturation(self.saturation);
+        if self.follow_time {
+            uniforms.with_solar_glass()
+        } else {
+            uniforms
+        }
     }
 }
 
@@ -187,6 +199,34 @@ struct Lamp {
 }
 
 impl Lamp {
+    #[cfg(any(target_os = "windows", test))]
+    fn preferences_panel(&mut self, ui: &mut egui::Ui, window: Option<&Window>) -> bool {
+        egui::CentralPanel::default()
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .show(ui, |ui| {
+                        self.panel(ui, window, window.is_some_and(|w| w.fullscreen().is_some()))
+                    })
+                    .inner
+            })
+            .inner
+    }
+
+    #[cfg(target_os = "windows")]
+    fn control_status(&self, window: Option<&Window>) -> impl PartialEq + use<> {
+        (
+            self.settings,
+            self.feed_wanted,
+            self.monitor.clone(),
+            window.is_some_and(|w| w.fullscreen().is_some()),
+            self.startup.fullscreen_on.clone(),
+            self.startup_error.clone(),
+            self.display_error.clone(),
+            self.appearance.error.clone(),
+            self.feed_error.clone(),
+        )
+    }
+
     fn new(
         render_state: egui_wgpu::RenderState,
         ctx: &egui::Context,
@@ -452,11 +492,21 @@ impl Lamp {
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
                     .max_height((ctx.content_rect().height() - 64.0).max(80.0))
-                    .show(ui, |ui| self.panel(ui, window, full));
+                    .show(ui, |ui| {
+                        if self.panel(ui, window, full) {
+                            self.controls = false;
+                        }
+                        ui.small(format!(
+                            "{}: controls   ·   F11: full screen",
+                            ui.ctx().format_shortcut(&CONTROLS_SHORTCUT)
+                        ));
+                    });
             });
     }
 
-    fn panel(&mut self, ui: &mut egui::Ui, window: Option<&Window>, full: bool) {
+    // The same widgets and persistence for the inline controls and the separate viewport.
+    // Return Done to the presenting surface; it must not close the other one.
+    fn panel(&mut self, ui: &mut egui::Ui, window: Option<&Window>, full: bool) -> bool {
         let previous = self.settings;
         let selection = PRESETS
             .iter()
@@ -579,14 +629,9 @@ impl Lamp {
             {
                 self.set_fullscreen(window, !full);
             }
-            if ui.button("Done").clicked() {
-                self.controls = false;
-            }
-        });
-        ui.small(format!(
-            "{}: controls   ·   F11: full screen",
-            ui.ctx().format_shortcut(&CONTROLS_SHORTCUT)
-        ));
+            ui.button("Done").clicked()
+        })
+        .inner
     }
     fn startup_controls(
         &mut self,
@@ -706,6 +751,7 @@ impl Lamp {
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 impl eframe::App for Lamp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.show(ui, frame.winit_window().map(|w| w.as_ref()));

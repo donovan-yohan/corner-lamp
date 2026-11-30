@@ -205,14 +205,20 @@ fn air_optics(p: vec2f, pitch: vec2f, heater: f32) -> vec2f {
     let dye = pigment(palette(uv.y));
     let base = pigment(scene.colors[0].rgb);
     let tint = pigment(scene.colors[3].rgb);
-    let light = mix(dye, vec3f(1.0, .96, .81), .18);
+    let solar_glass = scene.grade.y > .5;
+    let light = mix(select(dye, tint, solar_glass), vec3f(1.0, .96, .81), .18);
     let heater = soft(y - .017, .20) * soft(x + .045, .53);
-    let liquid = vec3f(.006, .004, .007) + tint * (.21 + .075 * soft(x + .09, .51)) + dye * .024 + base * (.063 * heater);
+    let liquid = vec3f(.006, .004, .007)
+        + tint * (select(.21, .36, solar_glass) + .075 * soft(x + .09, .51))
+        + dye * select(.024, .002, solar_glass) + base * (select(.063, .009, solar_glass) * heater);
     let field = liquid_wax(p, pitch, glow > 0.0);
     let aa = clamp(fwidth(field.distance) * .69, .0015, .023);
     let wax_alpha = 1.0 - smoothstep(-aa, aa, field.distance);
     let air = air_optics(p, pitch, heater);
-    let haze = glow * (field.radiance + base * (.027 * heater));
+    // Let wax glow along its contour without washing its pigment over the whole tank.
+    let near_wax = 1.0 - smoothstep(.008, .10, field.distance);
+    let spill = select(1.0, mix(.035, .50, near_wax), solar_glass);
+    let haze = glow * (field.radiance * spill + base * (select(.027, .004, solar_glass) * heater));
     let lit_liquid = liquid + light * air.x - liquid * min(.25, air.y)
         + haze / (1.0 + 1.38 * dot(haze, vec3f(.2126, .7152, .0722)));
     // Illuminated wax, not a hard-lit surface. A broad transmission term

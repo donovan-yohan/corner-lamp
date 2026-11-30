@@ -81,7 +81,7 @@ pub fn preview(
             );
             let (palette, intensity) = solar_palette(day, at, DEFAULT_INTENSITY);
             (
-                Uniforms::new(canvas, time, palette, intensity, DEFAULT_GLOW),
+                Uniforms::new(canvas, time, palette, intensity, DEFAULT_GLOW).with_solar_glass(),
                 "Solar palette",
             )
         }

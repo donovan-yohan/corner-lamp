@@ -37,6 +37,25 @@ The Rust motion model circulates a conserved wax budget between two reservoirs. 
 
 **Saturation** starts at `1.0` (original color). Try `1.5` on a display that looks washed out. It adjusts the finished color rather than the lamp intensity, works with manual palettes and Follow the sun, and is remembered. The optional Desktop Ambient feed follows the rendered color. To compare without changing preferences, add `--saturation 1.5` to a `--preview` command.
 
+## Playback
+
+**Running** renders the lamp normally. **Paused** holds exactly the last composited artwork, including its light and colors. Resizing fits that frame without stretching it; new appearance settings take effect when you run the lamp again. **Off** blacks only the lamp canvas; controls stay available. Neither idle mode advances the wax, samples the GPU feed, or schedules animation or solar redraws. Returning to Running starts from the held motion time without catching up; Follow the sun applies the current daylight palette. Pausing after the Off canvas is displayed holds black until Running.
+
+Choose a mode in **Playback** in Preferences or the inline controls. Each launch starts Running. Playback does not change saved display, feed, or appearance preferences.
+
+On Windows, a script in the same interactive logon session can control the running instance without focusing it:
+
+```powershell
+$exe = (Resolve-Path .\target\release\corner-lamp.exe).Path
+$lamp = Start-Process $exe -ArgumentList '--playback','paused' -RedirectStandardOutput .\lamp-out.txt -RedirectStandardError .\lamp-error.txt -Wait -PassThru
+Get-Content .\lamp-out.txt
+$lamp.ExitCode
+```
+
+Pass exactly one of `running`, `paused`, `off`, or `status`. On success, stdout is one line containing the live mode in lowercase and the exit code is zero. A set command is acknowledged by the app's playback owner, not by the taskbar or the LED receiver. `status` reads that owner without changing the mode. An absent endpoint, rejection or timeout returns a nonzero exit and a diagnostic on stderr; after a timeout use `status` to reconcile before deciding whether to retry. On Windows, the first instance reserves its local playback pipe before opening a window; another launch in the same interactive logon fails without starting artwork or the feed. Call `--playback` with the same `corner-lamp.exe` path used by the running instance, not a copy in a build or staging directory. Before sending the command, the CLI checks the connected server’s kernel-reported process, exact Windows-reported executable path, user SID, logon SID, and Windows session. Failed verification sends no command. Live CLI control is Windows-only; macOS uses the inline controls.
+
+The local transport is `\\.\pipe\CornerLamp.Playback.v1.<session>.<logon-sid>` (remote clients are rejected). Each connection carries one message byte: `01` Running, `02` Paused, `03` Off, or `10` Status (hex). The reply is the accepted mode byte (`01`–`03`) or `00` for rejection. The CLI is the supported scripting interface.
+
 ## Solar palettes
 
 **Follow the sun** is an opt-in, standalone mode. It uses a city-level latitude and longitude to estimate sunrise and sunset on the device. There are no API requests, location permissions, or Aether dependencies. The lamp and its Desktop Ambient feed get the same palette.
@@ -67,7 +86,7 @@ Off by default. **Publish lamp colors to Desktop Ambient** saves the opt-in for 
 | 12–19 | Width and height of the base scene as two little-endian 32-bit integers |
 | 20–7699 | 64×40 RGB24, row-major, top row first, covering the full scene |
 
-Desktop Ambient is a separate app. Select **Corner Lamp (app only)** there to use this feed. The receiver must support `CLF2` for aspect-aware preview; the lamp works independently with the feed turned off.
+Desktop Ambient is a separate app. Select **Corner Lamp (app only)** there to use this feed. The receiver must support `CLF2` for aspect-aware preview; the lamp works independently with the feed turned off. Paused stops sending; Desktop Ambient holds its last LED frame and the preview waits after the existing 1.5-second freshness window. Entering Off (or enabling the feed while already Off) attempts one all-black `CLF2` frame without a GPU readback, within the existing send cadence. It does not keep sending, and UDP has no delivery acknowledgement. If Running is selected before the send slot, artwork can resume immediately, but the pending black packet takes priority over resumed color. If the socket does not accept the black packet, the app reports a feed error and stops sending instead of resuming color. Multiple Off transitions before that slot share the same pending dispatch; explicitly disabling the feed cancels it.
 
 ## Headless checks
 

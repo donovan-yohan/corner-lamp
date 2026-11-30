@@ -40,6 +40,13 @@ impl Publisher {
         })
     }
 
+    pub fn publish_black(&mut self, source_extent: [u32; 2]) -> Result<()> {
+        if !self.publish(&[0; RGB_BYTES], source_extent)? {
+            return Err("black frame was not sent; lighting feed stopped".into());
+        }
+        Ok(())
+    }
+
     pub fn publish(&mut self, rgb: &[u8], source_extent: [u32; 2]) -> Result<bool> {
         if !self.delay().is_zero() {
             return Ok(false);
@@ -65,5 +72,32 @@ impl Publisher {
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => Ok(false),
             Err(err) => Err(err.into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn black_dispatch_cannot_succeed_without_sending_a_datagram() {
+        let receiver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        receiver.set_nonblocking(true).unwrap();
+        let mut publisher = Publisher::new(receiver.local_addr().unwrap().port()).unwrap();
+        publisher.prev_attempt = Some(Instant::now() + Duration::from_secs(60));
+        assert!(publisher.publish_black([64, 40]).is_err());
+        let mut packet = [0xff; HEADER_BYTES + RGB_BYTES];
+        assert_eq!(
+            receiver.recv(&mut packet).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        receiver.set_nonblocking(false).unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        publisher.prev_attempt = None;
+        publisher.publish_black([64, 40]).unwrap();
+        assert_eq!(receiver.recv(&mut packet).unwrap(), packet.len());
+        assert!(packet[HEADER_BYTES..].iter().all(|byte| *byte == 0));
     }
 }

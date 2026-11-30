@@ -722,7 +722,7 @@ fn shape(x: f64, y: f64, rx: f64, ry: f64, contour: [f64; 4]) -> Flow {
 
 /// Fixed step state is retained by the live renderer. Deterministic headless
 /// renders can seek from the same seed, independent of frame pacing or DPI.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Timeline {
     tick: u64,
     tank: Tank,

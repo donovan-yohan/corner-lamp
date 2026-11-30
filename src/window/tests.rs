@@ -491,6 +491,76 @@ fn off_blacks_only_the_lamp_and_emits_one_rate_limited_cpu_feed_frame() {
     );
 }
 
+#[test]
+fn rapid_off_then_running_preserves_black_before_resumed_color() {
+    let ctx = egui::Context::default();
+    let mut lamp = fixture_lamp(&ctx);
+    lamp.settings.motion = 0.0;
+    let listener = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    lamp.publisher = Some(feed::Publisher::new(listener.local_addr().unwrap().port()).unwrap());
+    lamp.set_feed_enabled(true);
+    let size = [240, 360];
+    let extent = [120, 180];
+    let target = Target::new(
+        &lamp.gpu.device,
+        "rapid playback",
+        size,
+        wgpu::TextureUsages::COPY_SRC,
+    );
+    let running = composite(&mut lamp, &ctx, &target, 0.0, vec![]);
+    // Commands arrive after the colorful send, before its next send slot.
+    assert!(!lamp.publisher.as_ref().unwrap().delay().is_zero());
+    for _ in 0..2 {
+        lamp.set_playback(Mode::Off);
+        lamp.set_playback(Mode::Off);
+        lamp.set_playback(Mode::Running);
+        lamp.set_playback(Mode::Running);
+    }
+    let color = packet_pixels_with_extent(&listener, extent);
+    assert!(color.iter().any(|&v| v != 0));
+    assert!(
+        lamp.black_pending,
+        "Running must not cancel an accepted Off dispatch"
+    );
+    lamp.sync_feed().unwrap();
+    assert!(
+        lamp.capture.is_none(),
+        "a new color readback cannot overtake pending black"
+    );
+
+    let timer = crate::test_timer::Timer::new().unwrap();
+    let wait_for_slot = |lamp: &Lamp| loop {
+        let delay = lamp.publisher.as_ref().unwrap().delay();
+        if delay.is_zero() {
+            break;
+        }
+        timer.wait(delay).unwrap();
+    };
+    wait_for_slot(&lamp);
+    assert_eq!(composite(&mut lamp, &ctx, &target, 1.0, vec![]), running);
+    assert!(
+        packet_pixels_with_extent(&listener, extent)
+            .iter()
+            .all(|&v| v == 0)
+    );
+    assert!(!lamp.black_pending);
+    wait_for_slot(&lamp);
+    assert_eq!(composite(&mut lamp, &ctx, &target, 2.0, vec![]), running);
+    assert_eq!(
+        packet_pixels_with_extent(&listener, extent),
+        color,
+        "coalesced Off intents are followed by color, not another black packet"
+    );
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        listener.recv(&mut [0; 8000]).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
 fn root_pass(
     lamp: &mut Lamp,
     ctx: &egui::Context,

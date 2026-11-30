@@ -41,7 +41,7 @@ impl Command {
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::{Request, Server, send};
+pub use windows::{Server, send};
 
 #[cfg(not(windows))]
 pub fn send(_: Command) -> crate::Result<()> {

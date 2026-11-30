@@ -61,6 +61,14 @@ pub enum StartupMode {
 }
 
 pub fn launch(launch: Launch) -> Result<()> {
+    // The first/only pipe instance is the interactive launch admission. Do
+    // not start eframe, the tray, artwork or feed if admission fails.
+    #[cfg(target_os = "windows")]
+    let playback = crate::playback::Server::reserve().map_err(|err| {
+        format!(
+            "could not reserve the playback endpoint; another Corner Lamp may be running: {err}"
+        )
+    })?;
     let (startup, error) = Startup::load();
     let solar_override = launch.solar_location.is_some();
     let (solar_location, solar_error) = match (launch.solar_location, startup::platform_directory())
@@ -109,7 +117,7 @@ pub fn launch(launch: Launch) -> Result<()> {
             lamp.solar_clock = solar::Clock::new(solar_location);
             lamp.solar_error = solar_error;
             #[cfg(target_os = "windows")]
-            let lamp = preferences::DesktopApp::new(lamp, &cc.egui_ctx);
+            let lamp = preferences::DesktopApp::new(lamp, &cc.egui_ctx, playback);
             Ok(Box::new(lamp))
         }),
     )
@@ -371,7 +379,6 @@ impl Lamp {
         }
         match mode {
             Mode::Running => {
-                self.black_pending = false;
                 self.resume_origin = Some((self.clock, self.timeline.clone()));
             }
             Mode::Paused => self.selected = self.composited_art(),
@@ -435,8 +442,9 @@ impl Lamp {
             }
             self.gpu.device.poll(wgpu::PollType::Poll)?;
         }
-        if !self.feed_wanted {
-            // Drop any outstanding readback so it cannot be sent after re-enabling.
+        if !self.feed_wanted || self.black_pending {
+            // The one pending Off dispatch has priority over resumed color.
+            // Never start or drain a colorful readback before it has been attempted.
             self.capture = None;
             return Ok(());
         }
@@ -460,10 +468,11 @@ impl Lamp {
 
     fn paint_art(&mut self, ctx: &egui::Context, logical: egui::Vec2, density: f32) {
         self.feed_extent = render_size(logical * density, 1.0);
+        // A pending black dispatch belongs to the feed, not the current artwork mode.
+        if let Err(err) = self.service_black_feed(ctx) {
+            self.feed_failed(err);
+        }
         if self.playback != Mode::Running {
-            if let Err(err) = self.service_black_feed(ctx) {
-                self.feed_failed(err);
-            }
             return;
         }
         if let Err(err) = self.sync_feed() {

@@ -5,7 +5,7 @@ use std::{
     io,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     ptr::{null, null_mut},
-    sync::{Arc, mpsc},
+    sync::{Arc, OnceLock, mpsc},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -33,12 +33,13 @@ use windows_sys::Win32::{
         IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
         Pipes::{
             ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientSessionId,
-            GetNamedPipeServerSessionId, PIPE_READMODE_MESSAGE, PIPE_REJECT_REMOTE_CLIENTS,
-            PIPE_TYPE_MESSAGE, PIPE_WAIT, WaitNamedPipeW,
+            GetNamedPipeServerProcessId, GetNamedPipeServerSessionId, PIPE_READMODE_MESSAGE,
+            PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE, PIPE_WAIT, WaitNamedPipeW,
         },
         Threading::{
-            CreateEventW, GetCurrentProcess, INFINITE, OpenProcessToken, SetEvent,
-            WaitForMultipleObjects, WaitForSingleObject,
+            CreateEventW, GetCurrentProcess, INFINITE, OpenProcess, OpenProcessToken,
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW,
+            SetEvent, WaitForMultipleObjects, WaitForSingleObject,
         },
     },
 };
@@ -82,22 +83,27 @@ impl Request {
 }
 
 pub struct Server {
+    // Keep the first/only pipe instance reserved for the whole application
+    // lifetime even if the worker exits after an unexpected OS error.
+    _pipe: Arc<OwnedHandle>,
     stop: Arc<OwnedHandle>,
     worker: Option<JoinHandle<()>>,
+    wake: Arc<OnceLock<egui::Context>>,
+    requests: mpsc::Receiver<Request>,
 }
 
-struct Endpoint {
-    name: Vec<u16>,
+#[derive(PartialEq, Eq)]
+struct LogonIdentity {
     user_sid: String,
     logon_sid: String,
     session: u32,
 }
 
-impl Endpoint {
-    fn current() -> io::Result<Self> {
+impl LogonIdentity {
+    fn read(process: HANDLE) -> io::Result<Self> {
         let mut token = null_mut();
-        // SAFETY: OpenProcessToken writes one handle, owned by this scope on success.
-        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        // SAFETY: The caller keeps a valid process handle alive; the token is owned on success.
+        if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
             return Err(io::Error::last_os_error());
         }
         let token = owned(token)?;
@@ -114,19 +120,34 @@ impl Endpoint {
         let logon_sid = sid_text(groups.Groups[0].Sid)?;
         let session = unsafe { *id.as_ptr().cast::<u32>() };
         Ok(Self {
-            name: wide(&format!(
-                r"\\.\pipe\CornerLamp.Playback.v1.{session}.{logon_sid}"
-            )),
             user_sid,
             logon_sid,
             session,
+        })
+    }
+}
+
+struct Endpoint {
+    name: Vec<u16>,
+    logon: LogonIdentity,
+}
+
+impl Endpoint {
+    fn current() -> io::Result<Self> {
+        let logon = LogonIdentity::read(unsafe { GetCurrentProcess() })?;
+        Ok(Self {
+            name: wide(&format!(
+                r"\\.\pipe\CornerLamp.Playback.v1.{}.{}",
+                logon.session, logon.logon_sid
+            )),
+            logon,
         })
     }
 
     fn create_pipe(&self) -> io::Result<OwnedHandle> {
         let sddl = wide(&format!(
             "O:{}D:P(A;;GRGW;;;{})",
-            self.user_sid, self.logon_sid
+            self.logon.user_sid, self.logon.logon_sid
         ));
         let mut descriptor = Local(null_mut());
         // SAFETY: SDDL is a terminated UTF-16 string; output is held until pipe creation returns.
@@ -183,12 +204,16 @@ impl Endpoint {
             }
             result => result?,
         };
+        Ok(pipe)
+    }
+
+    fn authenticate(&self, pipe: &OwnedHandle, expected_image: &[u16]) -> io::Result<OwnedHandle> {
         let mut session = 0;
         let mut owner = null_mut();
         let mut descriptor = Local(null_mut());
         // SAFETY: The pipe stays open and the descriptor keeps the returned SID alive.
-        if unsafe { GetNamedPipeServerSessionId(raw(&pipe), &mut session) } == 0
-            || session != self.session
+        if unsafe { GetNamedPipeServerSessionId(raw(pipe), &mut session) } == 0
+            || session != self.logon.session
         {
             return Err(io::Error::other(
                 "Corner Lamp endpoint is outside this Windows session",
@@ -196,7 +221,7 @@ impl Endpoint {
         }
         let error = unsafe {
             GetSecurityInfo(
-                raw(&pipe),
+                raw(pipe),
                 SE_FILE_OBJECT,
                 OWNER_SECURITY_INFORMATION,
                 &mut owner,
@@ -209,13 +234,74 @@ impl Endpoint {
         if error != 0 {
             return Err(io::Error::from_raw_os_error(error as i32));
         }
-        if owner.is_null() || sid_text(owner)? != self.user_sid {
+        if owner.is_null() || sid_text(owner)? != self.logon.user_sid {
             return Err(io::Error::other(
                 "Corner Lamp endpoint belongs to another user",
             ));
         }
-        Ok(pipe)
+        // Authenticate the kernel-reported peer of this connection itself,
+        // not the pipe name/ACL owner or any bytes sent by the peer. Keep the
+        // queried process object alive through the command exchange.
+        let pid = server_pid(pipe)?;
+        let process = owned(unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                0,
+                pid,
+            )
+        })?;
+        if process_image(raw(&process))? != expected_image {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Corner Lamp endpoint is not running the same executable path",
+            ));
+        }
+        if LogonIdentity::read(raw(&process))? != self.logon {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Corner Lamp endpoint has a different user, logon, or session token",
+            ));
+        }
+        if server_pid(pipe)? != pid
+            || unsafe { WaitForSingleObject(raw(&process), 0) } != WAIT_TIMEOUT
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "Corner Lamp endpoint process changed or exited",
+            ));
+        }
+        Ok(process)
     }
+}
+
+fn server_pid(pipe: &OwnedHandle) -> io::Result<u32> {
+    let mut pid = 0;
+    // SAFETY: A connected pipe handle and a writable PID slot.
+    if unsafe { GetNamedPipeServerProcessId(raw(pipe), &mut pid) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if pid == 0 {
+        return Err(io::Error::other(
+            "Corner Lamp endpoint has no server process",
+        ));
+    }
+    Ok(pid)
+}
+
+fn process_image(process: HANDLE) -> io::Result<Vec<u16>> {
+    // Use the same Win32 query on both process objects; do not trust argv,
+    // filenames supplied by the caller, or an on-disk path canonicalization.
+    let mut path = vec![0_u16; 32_768];
+    let mut length = path.len() as u32;
+    // SAFETY: The caller keeps the process handle and buffer alive for the query.
+    if unsafe { QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut length) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if length == 0 || length as usize >= path.len() {
+        return Err(io::Error::other("invalid process image path length"));
+    }
+    path.truncate(length as usize);
+    Ok(path)
 }
 
 fn wide(value: &str) -> Vec<u16> {
@@ -298,7 +384,10 @@ fn operation(
         hEvent: raw(&done),
         ..Default::default()
     };
-    if start(&mut overlap) == 0 {
+    // The kernel can write this storage until drain completes. Keep one raw
+    // address throughout; never form a new Rust reference after starting I/O.
+    let overlap = std::ptr::addr_of_mut!(overlap);
+    if start(overlap) == 0 {
         let cause = io::Error::last_os_error();
         if cause.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
             return Err(cause);
@@ -323,14 +412,15 @@ fn operation(
             // SAFETY: CancelIoEx is asynchronous. The wait below also drains a
             // completion racing cancellation before overlap and buffer leave scope.
             unsafe {
-                CancelIoEx(raw(pipe), &overlap);
-                GetOverlappedResult(raw(pipe), &overlap, &mut 0, 1);
+                let mut drained = 0;
+                CancelIoEx(raw(pipe), overlap);
+                GetOverlappedResult(raw(pipe), overlap, &mut drained, 1);
             }
             return Err(err);
         }
     }
     let mut bytes = 0;
-    if unsafe { GetOverlappedResult(raw(pipe), &overlap, &mut bytes, 0) } == 0 {
+    if unsafe { GetOverlappedResult(raw(pipe), overlap, &mut bytes, 0) } == 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(bytes)
@@ -339,7 +429,13 @@ fn operation(
 fn read_byte(pipe: &OwnedHandle, stop: Option<&OwnedHandle>) -> io::Result<u8> {
     let mut byte = 0;
     let count = operation(pipe, stop, IO_MS, |overlap| unsafe {
-        ReadFile(raw(pipe), &mut byte, 1, null_mut(), overlap)
+        ReadFile(
+            raw(pipe),
+            std::ptr::addr_of_mut!(byte),
+            1,
+            null_mut(),
+            overlap,
+        )
     })?;
     if count == 1 {
         Ok(byte)
@@ -350,7 +446,7 @@ fn read_byte(pipe: &OwnedHandle, stop: Option<&OwnedHandle>) -> io::Result<u8> {
 
 fn write_byte(pipe: &OwnedHandle, stop: Option<&OwnedHandle>, byte: u8) -> io::Result<()> {
     let count = operation(pipe, stop, IO_MS, |overlap| unsafe {
-        WriteFile(raw(pipe), &byte, 1, null_mut(), overlap)
+        WriteFile(raw(pipe), std::ptr::addr_of!(byte), 1, null_mut(), overlap)
     })?;
     if count == 1 {
         Ok(())
@@ -360,18 +456,26 @@ fn write_byte(pipe: &OwnedHandle, stop: Option<&OwnedHandle>, byte: u8) -> io::R
 }
 
 impl Server {
-    pub fn start(ctx: egui::Context, tx: mpsc::SyncSender<Request>) -> io::Result<Self> {
-        Self::start_at(Endpoint::current()?, ctx, tx)
+    pub fn reserve() -> io::Result<Self> {
+        Self::start_at(Endpoint::current()?)
     }
 
-    fn start_at(
-        endpoint: Endpoint,
-        ctx: egui::Context,
-        tx: mpsc::SyncSender<Request>,
-    ) -> io::Result<Self> {
-        let pipe = endpoint.create_pipe()?;
+    pub fn mount(&self, ctx: &egui::Context) {
+        assert!(self.wake.set(ctx.clone()).is_ok(), "mount playback once");
+    }
+
+    pub fn take_request(&self) -> Option<Request> {
+        self.requests.try_recv().ok()
+    }
+
+    fn start_at(endpoint: Endpoint) -> io::Result<Self> {
+        let reservation = Arc::new(endpoint.create_pipe()?);
+        let pipe = reservation.clone();
         let stop = Arc::new(event()?);
         let signal = stop.clone();
+        let wake = Arc::new(OnceLock::<egui::Context>::new());
+        let target = wake.clone();
+        let (tx, requests) = mpsc::sync_channel(1);
         let worker = thread::Builder::new()
             .name("Corner Lamp playback".into())
             .spawn(move || {
@@ -397,7 +501,7 @@ impl Server {
                     }
                     let mut session = 0;
                     if unsafe { GetNamedPipeClientSessionId(raw(&pipe), &mut session) } != 0
-                        && session == endpoint.session
+                        && session == endpoint.logon.session
                         && let Ok(byte) = read_byte(&pipe, Some(&signal))
                     {
                         let command = if byte == STATUS {
@@ -407,6 +511,9 @@ impl Server {
                         };
                         let answer = command
                             .and_then(|command| {
+                                // Reservation precedes eframe. No intent can be queued
+                                // against a not-yet-mounted playback owner.
+                                let ctx = target.get()?;
                                 let (ack, rx) = mpsc::sync_channel(1);
                                 tx.try_send(Request {
                                     command,
@@ -428,8 +535,11 @@ impl Server {
                 }
             })?;
         Ok(Self {
+            _pipe: reservation,
             stop,
             worker: Some(worker),
+            wake,
+            requests,
         })
     }
 }
@@ -443,7 +553,7 @@ impl Drop for Server {
     }
 }
 
-fn transact(endpoint: &Endpoint, command: u8) -> io::Result<Mode> {
+fn transact(endpoint: &Endpoint, expected_image: &[u16], command: u8) -> io::Result<Mode> {
     let pipe = endpoint.open().map_err(|err| match err.raw_os_error() {
         Some(code) if code == ERROR_FILE_NOT_FOUND as i32 => io::Error::new(
             io::ErrorKind::NotFound,
@@ -451,6 +561,7 @@ fn transact(endpoint: &Endpoint, command: u8) -> io::Result<Mode> {
         ),
         _ => err,
     })?;
+    let _server = endpoint.authenticate(&pipe, expected_image)?;
     write_byte(&pipe, None, command)?;
     decode_mode(read_byte(&pipe, None)?).ok_or_else(|| {
         io::Error::other("Corner Lamp did not acknowledge playback; retry status to reconcile")
@@ -458,8 +569,10 @@ fn transact(endpoint: &Endpoint, command: u8) -> io::Result<Mode> {
 }
 
 pub fn send(command: Command) -> crate::Result<()> {
+    let caller_image = process_image(unsafe { GetCurrentProcess() })?;
     let mode = transact(
         &Endpoint::current()?,
+        &caller_image,
         match command {
             Command::Status => STATUS,
             Command::Set(mode) => mode_byte(mode),
@@ -481,35 +594,103 @@ pub fn send(command: Command) -> crate::Result<()> {
 mod tests {
     use super::*;
 
+    fn test_endpoint(name: &str) -> Endpoint {
+        let mut endpoint = Endpoint::current().unwrap();
+        endpoint.name.pop();
+        endpoint
+            .name
+            .extend(wide(&format!(".test.{}.{name}", std::process::id())));
+        endpoint
+    }
+
+    fn current_image() -> Vec<u16> {
+        process_image(unsafe { GetCurrentProcess() }).unwrap()
+    }
+
+    #[test]
+    fn reservation_rejects_a_competitor_before_mount_and_releases_for_a_successor() {
+        let endpoint = || test_endpoint("reservation");
+        let first = Server::start_at(endpoint()).unwrap();
+        assert!(Server::start_at(endpoint()).is_err());
+        // Before eframe mounts, even the correct binary cannot enqueue a change.
+        assert!(transact(&endpoint(), &current_image(), mode_byte(Mode::Off)).is_err());
+        assert!(first.take_request().is_none());
+        drop(first);
+        assert_eq!(
+            transact(&endpoint(), &current_image(), STATUS)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+
+        let next = Server::start_at(endpoint()).unwrap();
+        next.mount(&egui::Context::default());
+        let client =
+            thread::spawn(move || transact(&endpoint(), &current_image(), STATUS).unwrap());
+        next.requests
+            .recv_timeout(COMMAND_WAIT)
+            .unwrap()
+            .apply(|command| {
+                assert_eq!(command, Command::Status);
+                Mode::Running
+            });
+        assert_eq!(client.join().unwrap(), Mode::Running);
+    }
+
+    #[test]
+    fn connected_pipe_refuses_wrong_image_and_logon_before_sending_a_command() {
+        let endpoint = || test_endpoint("identity");
+        let server = Server::start_at(endpoint()).unwrap();
+        server.mount(&egui::Context::default());
+        let mut wrong_image = current_image();
+        wrong_image.extend(".wrong.exe".encode_utf16());
+        let wrong = transact(&endpoint(), &wrong_image, mode_byte(Mode::Off)).unwrap_err();
+        assert_eq!(wrong.kind(), io::ErrorKind::PermissionDenied);
+        assert!(wrong.to_string().contains("same executable path"));
+        assert!(server.take_request().is_none());
+
+        // Keep the real pipe name, DACL owner, and session. Only the expected
+        // logon SID differs, so the refusal must come from the process token.
+        let mut wrong_logon = endpoint();
+        wrong_logon.logon.logon_sid.push_str("-1");
+        let wrong = transact(&wrong_logon, &current_image(), mode_byte(Mode::Off)).unwrap_err();
+        assert_eq!(wrong.kind(), io::ErrorKind::PermissionDenied);
+        assert!(
+            wrong
+                .to_string()
+                .contains("different user, logon, or session token")
+        );
+        assert!(server.take_request().is_none());
+
+        let client =
+            thread::spawn(move || transact(&endpoint(), &current_image(), STATUS).unwrap());
+        server
+            .requests
+            .recv_timeout(COMMAND_WAIT)
+            .unwrap()
+            .apply(|command| {
+                assert_eq!(command, Command::Status);
+                Mode::Running
+            });
+        assert_eq!(client.join().unwrap(), Mode::Running);
+    }
+
     #[test]
     fn native_pipe_waits_for_ui_acceptance_and_refuses_out_of_protocol_bytes() {
-        let endpoint = || {
-            let mut endpoint = Endpoint::current().unwrap();
-            endpoint.name.pop();
-            endpoint
-                .name
-                .extend(wide(&format!(".test.{}", std::process::id())));
-            endpoint
-        };
+        let endpoint = || test_endpoint("ack");
         let ctx = egui::Context::default();
         let (wakes, wake) = mpsc::channel();
         ctx.set_request_repaint_callback(move |event| {
             assert_eq!(event.viewport_id, egui::ViewportId::ROOT);
             let _ = wakes.send(());
         });
-        let (tx, rx) = mpsc::sync_channel(1);
-        let server = Server::start_at(endpoint(), ctx, tx).unwrap();
-        assert!(
-            Server::start_at(
-                endpoint(),
-                egui::Context::default(),
-                mpsc::sync_channel(1).0
-            )
-            .is_err()
-        );
-        let client = thread::spawn(move || transact(&endpoint(), mode_byte(Mode::Off)).unwrap());
+        let server = Server::start_at(endpoint()).unwrap();
+        server.mount(&ctx);
+        let client = thread::spawn(move || {
+            transact(&endpoint(), &current_image(), mode_byte(Mode::Off)).unwrap()
+        });
         wake.recv_timeout(COMMAND_WAIT).unwrap();
-        let request = rx.recv_timeout(COMMAND_WAIT).unwrap();
+        let request = server.requests.recv_timeout(COMMAND_WAIT).unwrap();
         assert!(!client.is_finished());
         request.apply(|command| {
             assert_eq!(command, Command::Set(Mode::Off));
@@ -517,23 +698,25 @@ mod tests {
         });
         assert_eq!(client.join().unwrap(), Mode::Off);
 
-        let client = thread::spawn(move || transact(&endpoint(), STATUS).unwrap());
-        rx.recv_timeout(COMMAND_WAIT).unwrap().apply(|command| {
-            assert_eq!(command, Command::Status);
-            Mode::Off
-        });
+        let client =
+            thread::spawn(move || transact(&endpoint(), &current_image(), STATUS).unwrap());
+        server
+            .requests
+            .recv_timeout(COMMAND_WAIT)
+            .unwrap()
+            .apply(|command| {
+                assert_eq!(command, Command::Status);
+                Mode::Off
+            });
         assert_eq!(client.join().unwrap(), Mode::Off);
 
-        let client = thread::spawn(move || transact(&endpoint(), mode_byte(Mode::Running)));
-        let expired = rx.recv_timeout(COMMAND_WAIT).unwrap();
+        let client = thread::spawn(move || {
+            transact(&endpoint(), &current_image(), mode_byte(Mode::Running))
+        });
+        let expired = server.requests.recv_timeout(COMMAND_WAIT).unwrap();
         assert!(client.join().unwrap().is_err());
         expired.apply(|_| panic!("a timed-out request must not change the lamp"));
-        assert!(transact(&endpoint(), 0xff).is_err());
-        assert!(rx.try_recv().is_err());
-        drop(server);
-        assert_eq!(
-            transact(&endpoint(), STATUS).unwrap_err().kind(),
-            io::ErrorKind::NotFound
-        );
+        assert!(transact(&endpoint(), &current_image(), 0xff).is_err());
+        assert!(server.take_request().is_none());
     }
 }

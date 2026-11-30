@@ -1,5 +1,5 @@
 use std::{
-    sync::{Arc, Mutex, Weak, mpsc},
+    sync::{Arc, Mutex, Weak},
     time::Instant,
 };
 
@@ -30,8 +30,7 @@ pub(in crate::window) struct DesktopApp {
     state: Arc<Mutex<State>>,
     request: Signal,
     tray: Option<Tray>,
-    playback_server: Option<playback::Server>,
-    playback_requests: mpsc::Receiver<playback::Request>,
+    playback_server: playback::Server,
 }
 
 struct State {
@@ -40,7 +39,11 @@ struct State {
 }
 
 impl DesktopApp {
-    pub(in crate::window) fn new(lamp: Lamp, ctx: &egui::Context) -> Self {
+    pub(in crate::window) fn new(
+        lamp: Lamp,
+        ctx: &egui::Context,
+        playback_server: playback::Server,
+    ) -> Self {
         let request = Signal::default();
         let tray = match Tray::start(ctx.clone(), request.clone()) {
             Ok(tray) => Some(tray),
@@ -49,14 +52,7 @@ impl DesktopApp {
                 None // Ctrl+, is still available if the notification area cannot start.
             }
         };
-        let (tx, playback_requests) = mpsc::sync_channel(1);
-        let playback_server = match playback::Server::start(ctx.clone(), tx) {
-            Ok(server) => Some(server),
-            Err(err) => {
-                eprintln!("Corner Lamp playback command endpoint: {err}");
-                None // A second window still has its own controls, not a second endpoint.
-            }
-        };
+        playback_server.mount(ctx);
         Self {
             state: Arc::new(Mutex::new(State {
                 lamp,
@@ -65,7 +61,6 @@ impl DesktopApp {
             request,
             tray,
             playback_server,
-            playback_requests,
         }
     }
 }
@@ -138,7 +133,7 @@ impl eframe::App for DesktopApp {
 
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         let mut state = self.state.lock().unwrap();
-        if let Ok(request) = self.playback_requests.try_recv() {
+        if let Some(request) = self.playback_server.take_request() {
             let before = state.lamp.playback;
             request.apply(|command| {
                 if let playback::Command::Set(mode) = command {
@@ -178,7 +173,6 @@ impl eframe::App for DesktopApp {
     }
 
     fn on_exit(&mut self) {
-        drop(self.playback_server.take());
         drop(self.tray.take());
         self.state.lock().unwrap().lamp.appearance.flush();
     }

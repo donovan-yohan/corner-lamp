@@ -1,7 +1,9 @@
 //! Reduced-order two-reservoir convection. A parcel owns wax from the moment
 //! it draws from a reservoir until it deposits it. The optical field is not
 //! the solver: surface tension, drag and heat are represented by a few modes.
-use crate::flow::{COUNT, Flow, PARCELS, SATELLITE_START, SATELLITES};
+use crate::flow::{
+    COUNT, Flow, PARCELS, SATELLITE_START, SATELLITES, SOURCE_HALF_START, TETHER_START,
+};
 
 const DT: f64 = 1.0 / 120.0;
 const HEIGHT: f64 = 8.0;
@@ -11,6 +13,30 @@ const DIRECTIONS: [f64; 2] = [1.0, -1.0];
 const NECK_ROOT: f64 = 0.24;
 const NECK_SHARE: f64 = 0.38;
 const RECOIL_TIME: f64 = 0.62;
+const PINCH_SETTLE: f64 = 0.105; // fraction of recoil spent finishing the attached pinch
+// The source-side lobe is reserved within the pool's existing wax budget.
+// neck_area remains the head's allotment; do not move the source reserve
+// through the departing parcel or change the long-running circulation.
+const SOURCE_NECK_SHARE: f64 = 0.18;
+
+// Characteristic radius of a pair, limited by the smaller side without a
+// hard minimum that would make changes on the larger side irrelevant.
+fn paired_radius(a: f64, b: f64) -> f64 {
+    2.0 * a * b / (a + b).max(f64::EPSILON)
+}
+
+fn reach_bonus(source: f64, target: f64) -> f64 {
+    0.84 * ease(
+        0.25,
+        0.85,
+        paired_radius(0.73 * source.sqrt(), target.sqrt()),
+    )
+}
+
+fn draw_radius(source_area: f64, head_radius: f64) -> f64 {
+    let pool_radius = 0.73 * source_area.sqrt();
+    (0.72 * paired_radius(pool_radius, head_radius)).min(head_radius * 0.70)
+}
 
 #[derive(Clone, Copy, Default)]
 struct Spring {
@@ -60,6 +86,14 @@ struct Docking {
     extents: [f64; 2],
 }
 
+#[derive(Clone, Copy)]
+struct Split {
+    source: Pool,
+    head: [f64; 2],
+    extents: [f64; 2],
+    area: f64,
+}
+
 #[derive(Clone, Copy, Default)]
 struct Parcel {
     phase: Phase,
@@ -67,6 +101,7 @@ struct Parcel {
     target: f64,
     draw_pace: f64,
     draw_reach: f64,
+    neck_reach: f64,
     x: f64,
     y: f64,
     vx: f64,
@@ -77,6 +112,7 @@ struct Parcel {
     strain: Spring,
     neck_area: f64,
     recoil: f64,
+    split: Option<Split>,
     neck_root_x: f64,
     side: f64,
     taper: f64,
@@ -85,6 +121,20 @@ struct Parcel {
 }
 
 impl Parcel {
+    fn draw_stretch(self) -> f64 {
+        self.draw_reach + 1.42 * (self.adhesion - 0.41)
+    }
+
+    fn presentation_y(self, end: usize, y: f64) -> f64 {
+        let sign = DIRECTIONS[end];
+        let distance = sign * (y - from_end(end, 0.0));
+        // Extend the source-side draw in display space, then ease back to
+        // ordinary transit. The coordinate map stays monotone, so neither
+        // head reverses nor jumps at the break or during recoil.
+        let lift = ease(0.32, 1.42, distance) * (1.0 - ease(1.59, 3.42, distance));
+        y + sign * self.neck_reach * lift
+    }
+
     fn extents(self) -> [f64; 2] {
         if self.phase == Phase::Dock {
             // Draw the nose into the lip separately. Resizing both axes by
@@ -290,6 +340,7 @@ impl Tank {
             } else {
                 1.55 + 0.35 * (target - 0.58).max(0.0)
             },
+            neck_reach: reach_bonus(source.area - target, target),
             x: source.x * 0.35 + side * if follower { 0.38 } else { 0.24 },
             y: from_end(i, 0.24),
             heat: 1.0,
@@ -356,7 +407,7 @@ impl Tank {
                     p.area += mass;
                     source.area -= mass;
                     let fill = p.area / p.target;
-                    let stretch = p.draw_reach + 1.42 * (p.adhesion - 0.41);
+                    let stretch = p.draw_stretch();
                     // The parcel owns both the head and the neck. Late in
                     // the draw, wax moves from the head into the extension.
                     p.neck_area = p.area * NECK_SHARE * fill.powi(5);
@@ -406,6 +457,12 @@ impl Tank {
                                 );
                             }
                         }
+                        p.split = Some(Split {
+                            source: *source,
+                            head: [p.x, p.y],
+                            extents: p.extents(),
+                            area: p.neck_area,
+                        });
                     }
                 }
                 Phase::Free => {
@@ -419,11 +476,15 @@ impl Tank {
                         } else {
                             0.0
                         };
-                        let returned = (previous - p.neck_area) / p.target;
-                        // The tail pays out its pull as it catches the head.
-                        // This gives the head both a forward kick and a spring wobble.
-                        p.vy += direction * 0.55 * returned;
-                        p.strain.velocity -= 1.75 * returned;
+                        let released = previous - p.neck_area;
+                        // These are head-side units only. The source reserve
+                        // shrinks in place as its tip retracts into the pool.
+                        let reclaimed = released / p.target;
+                        p.vy += direction * 0.55 * reclaimed;
+                        p.strain.velocity -= 1.75 * reclaimed;
+                        if p.neck_area == 0.0 {
+                            p.split = None;
+                        }
                     }
                     p.heat += (0.46 - p.heat) * 0.112 * DT;
                     // Larger bodies relax toward a lower cruising speed, but
@@ -601,20 +662,33 @@ impl Tank {
         // Above this small-window limit, object size is independent of the crop.
         let fit = (width / 1.42).min(height / 3.0).min(1.0);
         let mut flows = [Flow::default(); COUNT];
-        for i in 0..2 {
-            let pool = self.pool[i];
+        let pool_shape = |i: usize, pool: Pool, held: f64| {
             let sign = DIRECTIONS[i];
             let stretch = pool.ripple.displacement.clamp(-0.37, 0.37).exp();
-            let rest_rx = (pool.area * [2.64, 2.23][i]).sqrt();
-            let rest_ry = pool.area / rest_rx * [1.55, 1.73][i];
-            flows[i] = shape(
+            let bulk = pool.area - held.min(pool.area * 0.14);
+            let rest_rx = (bulk * [2.64, 2.23][i]).sqrt();
+            let rest_ry = bulk / rest_rx * [1.55, 1.73][i];
+            shape(
                 map_x(pool.x),
-                map_y(from_end(i, pool.resting_lip())) - sign * rest_ry * fit,
+                map_y(from_end(i, Pool { area: bulk, ..pool }.resting_lip()))
+                    - sign * rest_ry * fit,
                 rest_rx * stretch * fit,
                 rest_ry / stretch * fit,
                 [pool.x * 0.17, -pool.x * 0.19, sign * 0.11, 0.0],
-            );
+            )
+        };
+        for (i, flow) in flows[..2].iter_mut().enumerate() {
+            let held =
+                SOURCE_NECK_SHARE * (self.parcel[i].neck_area + self.parcel[i + 2].neck_area);
+            *flow = pool_shape(i, self.pool[i], held);
         }
+        let face = |flow: Flow, normal: f64| {
+            let [x, y, rx, ry] = flow.bounds.map(f64::from);
+            [
+                x + normal * rx * f64::from(flow.contour[0]),
+                y + normal * ry,
+            ]
+        };
         for (slot, p) in self.parcel.into_iter().enumerate() {
             let i = slot % 2;
             let sign = DIRECTIONS[i];
@@ -624,7 +698,7 @@ impl Tank {
             let [rx, ry] = p.extents();
             let limit = width * 0.47;
             let x = map_x(p.x).clamp(-limit, limit);
-            let y = map_y(p.y);
+            let y = map_y(p.presentation_y(i, p.y));
             flows[2 + slot] = shape(
                 x,
                 y,
@@ -637,20 +711,58 @@ impl Tank {
                     p.waist,
                 ],
             );
-            if p.neck_area > 0.0 {
+            if let Some(split) = p.split.filter(|_| p.recoil >= PINCH_SETTLE) {
+                let source = face(flows[i], sign);
+                let head = face(flows[2 + slot], -sign);
+                let root_y = map_y(from_end(i, NECK_ROOT)) - sign * (1.0 - fit) * 0.12;
+                let [start_x, start_y] = split.head;
+                let start_x = map_x(start_x).clamp(-limit, limit);
+                let start_y = map_y(p.presentation_y(i, start_y));
+                let root_x = map_x(p.neck_root_x);
+                let span = (start_y - root_y).abs();
+                let old_rim = face(
+                    pool_shape(i, split.source, split.area * SOURCE_NECK_SHARE),
+                    sign,
+                )[1];
+                let old_head_face = start_y - sign * split.extents[1] * fit;
+                let t = ((old_rim + old_head_face - root_y - start_y) / span.max(0.0001))
+                    .clamp(-0.83, 0.83);
+                // Start both tips at the same waist and spine used while attached.
+                let cut = [
+                    (root_x + start_x) * 0.5
+                        + (start_x - root_x) * 0.5 * sign * t * (1.5 - 0.5 * t * t),
+                    (root_y + start_y + t * span) * 0.5,
+                ];
+                let scale = (split.area * fit / (0.68 * span + 0.29 * fit))
+                    .min(split.extents[0] * 0.53)
+                    * fit;
+                let pull = 1.0 - (1.0 - ((p.recoil - PINCH_SETTLE) / 0.53).min(1.0)).powi(2);
+                flows[SOURCE_HALF_START + slot] = recoil_half(source, cut, sign, scale, fit, pull);
+                flows[TETHER_START + slot] = recoil_half(head, cut, -sign, scale, fit, pull);
+            } else if p.neck_area > 0.0 {
                 let root = map_y(from_end(i, NECK_ROOT)) - sign * (1.0 - fit) * 0.12;
                 let anchor = map_x(p.neck_root_x);
-                let to_head = 1.0 - (1.0 - p.recoil).powi(3);
-                let root = root + (y - root) * to_head;
-                let anchor = anchor + (x - anchor) * to_head;
-                let length = (y - root).abs();
-                let radius = (p.neck_area * fit / (0.68 * length + 0.29 * fit)).min(rx * 0.53);
-                flows[2 + PARCELS + slot] = tether(
+                let radius = draw_radius(self.pool[i].area, rx);
+                let head_face = y - sign * ry * fit;
+                let source_face = face(flows[i], sign)[1];
+                let exposed_waist = (source_face + head_face) * 0.5;
+                let gap = sign * (head_face - source_face);
+                // Thin by exposed extension, not by the percentage of wax
+                // drawn. The size-dependent reach leaves room for a broad
+                // bridge to age naturally into the final filament.
+                let break_y = from_end(i, NECK_ROOT + 0.91 * p.draw_stretch());
+                let break_center = map_y(p.presentation_y(i, break_y));
+                let break_gap = sign * (break_center - source_face) - ry * fit;
+                let extension = gap / break_gap.max(0.26 * fit);
+                let pinch = 0.04
+                    + 0.84 * ease(0.12, 1.0, extension).powf(1.8)
+                    + 0.04 * ease(0.0, PINCH_SETTLE, p.recoil);
+                flows[TETHER_START + slot] = tether(
                     [anchor, root],
                     [x, y],
                     radius * fit,
                     fit,
-                    [-0.14 * p.side, 0.28 * sign, 0.23],
+                    [exposed_waist, pinch],
                 );
             } else if p.phase == Phase::Dock {
                 let receiver = 1 - i;
@@ -662,12 +774,13 @@ impl Tank {
                     * ease(0.02, 0.32, u)
                     * (p.area / p.dock.area).sqrt()
                     * ease(0.05 * fit, 0.42 * fit, (root - y) * sign);
-                flows[2 + PARCELS + slot] = tether(
+                let exposed_waist = (face(flows[receiver], -sign)[1] + y + sign * ry * fit) * 0.5;
+                flows[TETHER_START + slot] = tether(
                     [anchor, root],
                     [x, y],
                     radius * fit,
                     fit,
-                    [0.06 * p.side, 0.22 * sign, 0.26],
+                    [exposed_waist, 0.0],
                 );
             }
         }
@@ -692,24 +805,47 @@ impl Tank {
     }
 }
 
-fn tether(
-    [ax, ay]: [f64; 2],
-    [bx, by]: [f64; 2],
-    rx: f64,
+fn recoil_half(
+    [x, y]: [f64; 2],
+    cut: [f64; 2],
+    sign: f64,
+    width: f64,
     fit: f64,
-    [crook, flare, waist]: [f64; 3],
+    pull: f64,
 ) -> Flow {
+    let root = y - sign * 0.23 * fit;
+    let tip_x = cut[0] + (x - cut[0]) * pull;
+    let start = cut[1] - sign * 0.075 * fit;
+    let tip = start + (root - start) * pull;
+    let len = sign * (tip - root);
+    let visible = sign * (tip - y);
+    if visible <= 0.0 {
+        return Flow::default();
+    }
+    let cap = 0.12 * fit;
+    let radius = (width * 1.46).min(0.22 * fit) * ease(0.0, 0.16 * fit, visible);
+    shape(
+        (x + tip_x) * 0.5,
+        (root + tip) * 0.5,
+        radius,
+        0.5 * len + cap,
+        [(tip_x - x) * 0.5 * sign, sign * 2.0, cap, 0.0],
+    )
+}
+
+fn tether([ax, ay]: [f64; 2], [bx, by]: [f64; 2], rx: f64, fit: f64, waist: [f64; 2]) -> Flow {
     let dy = (by - ay) * 0.5;
-    let ry = dy.abs() + 0.16 * fit;
-    // Store the lean in world units in these slots. The two bearings stay
-    // aligned even when the neck thins or the receiver pulls sideways.
-    let offset = (bx - ax) * 0.5 * dy.signum() * ry / dy.abs().max(0.18 * fit);
+    let cap = 0.16 * fit;
+    // The cap starts at each bearing. Do not reconstruct shear by dividing
+    // by the neck width, which can vanish at separation.
+    let offset = (bx - ax) * 0.5 * dy.signum();
+    let center = (ay + by) * 0.5;
     shape(
         (ax + bx) * 0.5,
-        (ay + by) * 0.5,
+        center,
         rx,
-        ry,
-        [offset, crook, flare, waist],
+        dy.abs() + cap,
+        [offset, waist[1], cap, waist[0] - center],
     )
 }
 
@@ -965,6 +1101,38 @@ mod tests {
     }
 
     #[test]
+    fn a_bigger_pair_gets_a_wider_bridge_and_more_reach() {
+        let source = 0.58_f64;
+        let head = 0.36_f64;
+        let small_radius = draw_radius(source, head.sqrt());
+        let small_reach = reach_bonus(source, head);
+        for (a, b) in [(source * 1.6, head), (source, head * 1.6)] {
+            assert!(draw_radius(a, b.sqrt()) > small_radius);
+            assert!(reach_bonus(a, b) > small_reach);
+        }
+        let large = reach_bonus(source * 1.6, head * 1.6);
+        assert!(large > small_reach + 0.15);
+
+        for (end, sign) in DIRECTIONS.into_iter().enumerate() {
+            let parcel = Parcel {
+                neck_reach: 0.84,
+                ..Parcel::default()
+            };
+            let mut last = 0.0;
+            for index in 1..=400 {
+                let distance = f64::from(index) * 0.01;
+                let y = parcel.presentation_y(end, from_end(end, distance));
+                let displayed = sign * (y - from_end(end, 0.0));
+                assert!(displayed > last + 0.002, "warp reverses or stalls the head");
+                last = displayed;
+                if distance >= 3.42 {
+                    assert!((displayed - distance).abs() < 1e-12);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn departing_head_stays_round_and_reclaims_a_recoiling_tail() {
         for end in 0..2 {
             let mut tank = Tank::default();
@@ -1000,7 +1168,10 @@ mod tests {
                     if detached.is_some() {
                         peak_speed = peak_speed.max(p.vy.abs());
                     }
-                    if sign * (y - at_release) > 0.28 && tx == 0.0 {
+                    // Optical retirement can precede the last transfer of
+                    // wax, once the remaining tail is entirely inside the head.
+                    if sign * (y - at_release) > 0.28 && p.neck_area == 0.0 {
+                        assert_eq!(tx, 0.0, "a spent tail is still published");
                         let (small, speed) =
                             detached.expect("visible recoiling tail after separation");
                         assert!(

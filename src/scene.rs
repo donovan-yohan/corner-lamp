@@ -309,8 +309,8 @@ mod tests {
         assert_eq!(offset_of!(Uniforms, bubbles), 96);
         assert_eq!(offset_of!(Uniforms, currents), 512);
         assert_eq!(size_of::<Flow>(), 32);
-        assert_eq!(offset_of!(Uniforms, grade), 928);
-        assert_eq!(size_of::<Uniforms>(), 944);
+        assert_eq!(offset_of!(Uniforms, grade), 1056);
+        assert_eq!(size_of::<Uniforms>(), 1072);
     }
 
     #[test]

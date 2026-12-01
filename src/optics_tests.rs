@@ -69,22 +69,25 @@ fn isolated_piece(frame: &mut Uniforms, slot: usize, x: f32) {
 }
 
 fn render(gpu: &Gpu, frame: &Uniforms, name: &str) -> Vec<u8> {
-    let base = gpu.new_base(SIZE);
-    let mut readback = Readback::new(&gpu.device, SIZE);
+    let size = [frame.viewport[0] as u32, frame.viewport[1] as u32];
+    let base = gpu.new_base(size);
+    let mut readback = Readback::new(&gpu.device, size);
     let mut encoder = gpu.encoder();
     gpu.draw_lamp(&mut encoder, &base, frame);
     readback.copy(&mut encoder, &base.target);
     let submission = gpu.queue.submit([encoder.finish()]);
     readback.begin();
     let rgb = readback.wait_rgb(&gpu.device, submission).unwrap();
-    if let Some(dir) = std::env::var_os("CORNER_LAMP_TEST_EVIDENCE") {
+    if !name.is_empty()
+        && let Some(dir) = std::env::var_os("CORNER_LAMP_TEST_EVIDENCE")
+    {
         let path = std::path::Path::new(&dir).join(format!("{name}.png"));
         let file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(path)
             .unwrap();
-        let mut output = png::Encoder::new(std::io::BufWriter::new(file), SIZE[0], SIZE[1]);
+        let mut output = png::Encoder::new(std::io::BufWriter::new(file), size[0], size[1]);
         output.set_color(png::ColorType::Rgb);
         output.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
         let mut png = output.write_header().unwrap();
@@ -106,6 +109,176 @@ fn pool(rgb: &[u8]) -> f32 {
         .flat_map(|y| (-6..=6).map(move |x| luma_at(rgb, x, y)))
         .sum();
     luma / 169.0
+}
+
+#[test]
+fn higher_glow_lights_the_glass_without_bleaching_wax() {
+    use crate::scene::{MAX_GLOW, REFERENCE_SIZE, WINDOWS_DEFAULT_GLOW, solar_palette};
+
+    let gpu = Gpu::new(&Gpu::adapter(&instance(), None).unwrap()).unwrap();
+    let day = crate::solar::SolarDay::FIXED_LOCAL;
+    let (sunset, solar_intensity) = solar_palette(day, day.set, DEFAULT_INTENSITY);
+    for (name, palette, intensity, solar) in [
+        ("amber", colors(PRESETS[0].colors), DEFAULT_INTENSITY, false),
+        ("sunset", sunset, solar_intensity, true),
+    ] {
+        let mut frame = fixture();
+        frame.colors = palette;
+        frame.viewport[3] = intensity;
+        let mut portrait = Uniforms::new(
+            Canvas::new(REFERENCE_SIZE, [682.0, 2560.0]),
+            28.0,
+            palette,
+            intensity,
+            1.5,
+        );
+        if solar {
+            frame = frame.with_solar_glass();
+            portrait = portrait.with_solar_glass();
+        }
+        isolated_piece(&mut frame, 2, 0.0);
+        let [old, default, max] = [
+            ("old", 1.5),
+            ("default", WINDOWS_DEFAULT_GLOW),
+            ("max", MAX_GLOW),
+        ]
+        .map(|(step, glow)| {
+            frame.optics[0] = glow;
+            if std::env::var_os("CORNER_LAMP_TEST_EVIDENCE").is_some() {
+                portrait.optics[0] = glow;
+                render(&gpu, &portrait, &format!("glow-{name}-{step}"));
+            }
+            render(&gpu, &frame, "")
+        });
+        let sample = |rgb: &[u8]| {
+            (-5..=5)
+                .flat_map(|y| (41..=51).map(move |x| luma_at(rgb, x, y)))
+                .sum::<f32>()
+                / 121.0
+        };
+        let [old_halo, default_halo, max_halo] = [&old, &default, &max].map(|p| sample(p));
+        eprintln!(
+            "{name} halo luma (8-bit): old max {old_halo:.2}, Windows default {default_halo:.2}, new max {max_halo:.2}",
+        );
+        assert!(default_halo > old_halo + 3.0 && max_halo > default_halo + 3.0);
+        assert_eq!(luma_at(&old, 0, 0), luma_at(&max, 0, 0));
+    }
+}
+
+#[test]
+fn glow_spread_reaches_open_glass_without_a_dark_moat() {
+    use crate::scene::{
+        DEFAULT_GLOW_SPREAD, MAX_GLOW_SPREAD, MIN_GLOW_SPREAD, REFERENCE_SIZE,
+        WINDOWS_DEFAULT_GLOW, solar_palette,
+    };
+
+    let gpu = Gpu::new(&Gpu::adapter(&instance(), None).unwrap()).unwrap();
+    let day = crate::solar::SolarDay::FIXED_LOCAL;
+    let (sunset, sunset_intensity) = solar_palette(day, day.set, DEFAULT_INTENSITY);
+    let (night, night_intensity) = solar_palette(day, 0.0, DEFAULT_INTENSITY);
+    for (name, palette, intensity, solar) in [
+        ("amber", colors(PRESETS[0].colors), DEFAULT_INTENSITY, false),
+        ("sunset", sunset, sunset_intensity, true),
+        ("night", night, night_intensity, true),
+    ] {
+        let mut fixture = fixture();
+        fixture.colors = palette;
+        fixture.viewport[3] = intensity;
+        fixture.optics[0] = WINDOWS_DEFAULT_GLOW;
+        if solar {
+            fixture = fixture.with_solar_glass();
+        }
+        let mut body = fixture;
+        body.currents[2].bounds = [0.0, CENTER_Y, 0.25, 0.25];
+        let [tight, wide, max] = [MIN_GLOW_SPREAD, DEFAULT_GLOW_SPREAD, MAX_GLOW_SPREAD]
+            .map(|spread| render(&gpu, &body.with_glow_spread(spread), ""));
+        let far = |rgb: &[u8]| {
+            (301..=313)
+                .flat_map(|y| (-6..=6).map(move |x| luma_at(rgb, x, y)))
+                .sum::<f32>()
+                / 169.0
+        };
+        let [a, b, c] = [&tight, &wide, &max].map(|pixels| far(pixels));
+        eprintln!("{name} outer glass (8-bit luma): tight {a:.2}, default {b:.2}, max {c:.2}");
+        assert!(b > a + 3.5 && c > b + 1.25);
+        assert_eq!(luma_at(&tight, 0, 0), luma_at(&max, 0, 0));
+        // Subtract the same glass in a no-body control before comparing the
+        // exterior profile. The broad light must not detach into a ring.
+        let glass = render(&gpu, &fixture, "");
+        for pixels in [&wide, &max] {
+            let profile = [92, 104, 116, 128, 140, 152].map(|dx| {
+                (-3..=3)
+                    .map(|dy| luma_at(pixels, dx, dy) - luma_at(&glass, dx, dy))
+                    .sum::<f32>()
+                    / 7.0
+            });
+            eprintln!("{name} contour-to-glass profile: {profile:?}");
+            assert!(profile.windows(2).all(|p| p[1] <= p[0] + 1.0));
+            assert!(
+                profile[5] < profile[2] * 0.88,
+                "the middle of the bloom must visibly fall off, not plateau"
+            );
+        }
+        // Isolate the two source slots. A bare rim must emit into the tank
+        // without borrowing energy from an ordinary parcel or a neck.
+        for end in [0, 1] {
+            let mut pool = fixture;
+            let center = [-0.07, 2.07][end];
+            pool.currents[end].bounds = [0.0, center, 0.54, 0.27];
+            let old = render(&gpu, &pool, "");
+            let new = render(&gpu, &pool.with_glow_spread(DEFAULT_GLOW_SPREAD), "");
+            let lift = |reference: &[u8], y: i32| {
+                (-6..=6)
+                    .map(|dx| luma_at(&new, dx, y) - luma_at(reference, dx, y))
+                    .sum::<f32>()
+                    / 13.0
+            };
+            // Probe outside the heater's highlight shoulder and past the
+            // normal tight halo's footprint, on both sides of the tank.
+            let (near, far) = [(144, -48), (-80, 112)][end];
+            let a = lift(&glass, near);
+            let b = lift(&glass, far);
+            let extra = lift(&old, far);
+            eprintln!(
+                "{name} reservoir {end}: near {a:.2}, far {b:.2}, far above tight {extra:.2}"
+            );
+            assert!(
+                a > b + 3.0 && extra > 3.0,
+                "the reservoir must light adjacent glass and fade into the tank"
+            );
+        }
+        assert_eq!(
+            glass,
+            render(&gpu, &fixture.with_glow_spread(MAX_GLOW_SPREAD), "")
+        );
+        body.optics[0] = 0.0;
+        assert_eq!(
+            render(&gpu, &body, ""),
+            render(&gpu, &body.with_glow_spread(MAX_GLOW_SPREAD), "")
+        );
+
+        if solar && std::env::var_os("CORNER_LAMP_TEST_EVIDENCE").is_some() {
+            let portrait = Uniforms::new(
+                Canvas::new(REFERENCE_SIZE, [682.0, 2560.0]),
+                28.0,
+                palette,
+                intensity,
+                WINDOWS_DEFAULT_GLOW,
+            )
+            .with_solar_glass();
+            for (label, spread) in [
+                ("tight", MIN_GLOW_SPREAD),
+                ("default", DEFAULT_GLOW_SPREAD),
+                ("max", MAX_GLOW_SPREAD),
+            ] {
+                render(
+                    &gpu,
+                    &portrait.with_glow_spread(spread),
+                    &format!("spread-{name}-{label}"),
+                );
+            }
+        }
+    }
 }
 
 #[test]

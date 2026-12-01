@@ -51,6 +51,12 @@ pub const DEFAULT_INTENSITY: f32 = 0.82;
 pub const DEFAULT_SATURATION: f32 = 1.0;
 pub const MAX_SATURATION: f32 = 1.8;
 pub const DEFAULT_GLOW: f32 = 1.12;
+pub const MAX_GLOW: f32 = 4.5;
+pub const MIN_GLOW_SPREAD: f32 = 1.0;
+pub const DEFAULT_GLOW_SPREAD: f32 = 2.5;
+pub const MAX_GLOW_SPREAD: f32 = 3.0;
+#[cfg(any(target_os = "windows", test))]
+pub const WINDOWS_DEFAULT_GLOW: f32 = 2.75;
 
 // Bottom wax, transition wax, top wax and glass. The glass stays darker than
 // the wax even where neighboring hues overlap as the palette turns.
@@ -59,24 +65,93 @@ const DAWN: (Colors, f32) = ([0xff782e, 0xc288fa, 0x42bbff, 0xaa3f71], 0.90);
 const DAY: (Colors, f32) = ([0x9dff32, 0x53eb3c, 0x19d68e, 0x89620d], 1.0);
 const DUSK: (Colors, f32) = ([0xff8920, 0xfa279e, 0x831af2, 0x823022], 0.93);
 
-pub fn solar_palette(day: SolarDay, at: f64, intensity: f32) -> ([[f32; 4]; 4], f32) {
-    let stops = day.stops();
-    let keys = [NIGHT, DAWN, DAY, DAY, DUSK, NIGHT];
-    let hi = stops.partition_point(|&stop| stop <= at);
-    if hi == 0 || hi == stops.len() {
-        return (colors(NIGHT.0), intensity * NIGHT.1);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SolarPhase {
+    Sunrise,
+    Day,
+    Sunset,
+    Night,
+}
+
+impl SolarPhase {
+    pub const ALL: [Self; 4] = [Self::Sunrise, Self::Day, Self::Sunset, Self::Night];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sunrise => "Sunrise",
+            Self::Day => "Day",
+            Self::Sunset => "Sunset",
+            Self::Night => "Night",
+        }
     }
-    let [(a, l0), (b, l1)] = [keys[hi - 1], keys[hi]];
-    let t = ramp(stops[hi - 1], stops[hi], at) as f32;
-    let [a, b] = [colors(a), colors(b)];
-    let blend = if t == 0.0 || a == b {
-        a
-    } else if t == 1.0 {
-        b
-    } else {
-        std::array::from_fn(|i| blend_hue(a[i], b[i], t))
-    };
-    (blend, intensity * (l0 + (l1 - l0) * t))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SolarLook {
+    pub colors: Colors,
+    pub brightness: f32,
+}
+
+impl SolarLook {
+    pub const MIN_BRIGHTNESS: f32 = 0.2;
+    pub const MAX_BRIGHTNESS: f32 = 1.0;
+
+    pub fn project(self, intensity: f32) -> ([[f32; 4]; 4], f32) {
+        (colors(self.colors), intensity * self.brightness)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SolarLooks([SolarLook; 4]);
+
+impl Default for SolarLooks {
+    fn default() -> Self {
+        Self([DAWN, DAY, DUSK, NIGHT].map(|(colors, brightness)| SolarLook { colors, brightness }))
+    }
+}
+
+impl std::ops::Index<SolarPhase> for SolarLooks {
+    type Output = SolarLook;
+
+    fn index(&self, phase: SolarPhase) -> &SolarLook {
+        &self.0[phase as usize]
+    }
+}
+
+impl std::ops::IndexMut<SolarPhase> for SolarLooks {
+    fn index_mut(&mut self, phase: SolarPhase) -> &mut SolarLook {
+        &mut self.0[phase as usize]
+    }
+}
+
+pub fn solar_palette(day: SolarDay, at: f64, intensity: f32) -> ([[f32; 4]; 4], f32) {
+    SolarLooks::default().at(day, at, intensity)
+}
+
+impl SolarLooks {
+    pub fn at(self, day: SolarDay, at: f64, intensity: f32) -> ([[f32; 4]; 4], f32) {
+        use SolarPhase::{Day, Night, Sunrise, Sunset};
+        let stops = day.stops();
+        let keys = [Night, Sunrise, Day, Day, Sunset, Night];
+        let hi = stops.partition_point(|&stop| stop <= at);
+        if hi == 0 || hi == stops.len() {
+            return self[Night].project(intensity);
+        }
+        let [a, b] = [self[keys[hi - 1]], self[keys[hi]]];
+        let t = ramp(stops[hi - 1], stops[hi], at) as f32;
+        let [ac, bc] = [colors(a.colors), colors(b.colors)];
+        let blend = if t == 0.0 || ac == bc {
+            ac
+        } else if t == 1.0 {
+            bc
+        } else {
+            std::array::from_fn(|i| blend_hue(ac[i], bc[i], t))
+        };
+        (
+            blend,
+            intensity * (a.brightness + (b.brightness - a.brightness) * t),
+        )
+    }
 }
 
 fn hsv([r, g, b, _]: [f32; 4]) -> [f32; 3] {
@@ -127,7 +202,7 @@ pub struct Uniforms {
     pub colors: [[f32; 4]; 4],
     pub bubbles: [[f32; 4]; 26], // world x, y, radius, signed horizontal shear
     pub currents: [Flow; flow::COUNT],
-    grade: [f32; 4], // saturation, separate solar glass; reserved lanes
+    grade: [f32; 4], // saturation, separate solar glass, glow spread; reserved lane
     pub head_strain: [f32; flow::PARCELS], // axial extension of each neck-facing half
 }
 
@@ -168,6 +243,11 @@ impl Uniforms {
         self
     }
 
+    pub fn with_glow_spread(mut self, spread: f32) -> Self {
+        self.grade[2] = spread;
+        self
+    }
+
     pub fn new(
         canvas: Canvas,
         time: f64,
@@ -202,7 +282,7 @@ impl Uniforms {
             colors,
             bubbles: air_bubbles(time, width.into(), height.into()),
             currents: wax.flows,
-            grade: [DEFAULT_SATURATION, 0.0, 0.0, 0.0],
+            grade: [DEFAULT_SATURATION, 0.0, MIN_GLOW_SPREAD, 0.0],
             head_strain: wax.head_strain,
         }
     }
@@ -503,6 +583,37 @@ mod tests {
                 let hi = rgb[0].max(rgb[1]).max(rgb[2]);
                 assert!(lo / hi < 0.66 && hi > 0.7, "washed out wax: {rgb:?}");
             }
+        }
+    }
+
+    #[test]
+    fn customized_sunset_replaces_only_its_anchor_and_neighboring_fades() {
+        let day = SolarDay::FIXED_LOCAL;
+        let intensity = 0.82;
+        let defaults = SolarLooks::default();
+        let mut edited = defaults;
+        edited[SolarPhase::Sunset] = SolarLook {
+            colors: [0x365fff, 0xc980ea, 0xfc8291, 0x0f1543],
+            brightness: 0.55,
+        };
+        let [_, _, _, end_day, sunset, start_night] = day.stops();
+        let at = |looks: SolarLooks, time| looks.at(day, time, intensity);
+        for time in [0.0, day.rise, 43200.0, end_day, start_night, 86400.0] {
+            assert_eq!(at(edited, time), at(defaults, time));
+        }
+        assert_eq!(
+            at(edited, sunset),
+            edited[SolarPhase::Sunset].project(intensity)
+        );
+        for time in [end_day.midpoint(sunset), sunset.midpoint(start_night)] {
+            assert_ne!(at(edited, time), at(defaults, time));
+        }
+        edited[SolarPhase::Sunset] = defaults[SolarPhase::Sunset];
+        for time in (0..=86400).step_by(300) {
+            assert_eq!(
+                at(edited, time as f64),
+                solar_palette(day, time as f64, intensity)
+            );
         }
     }
 

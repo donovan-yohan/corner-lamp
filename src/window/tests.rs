@@ -66,6 +66,177 @@ fn fixture_lamp(ctx: &egui::Context) -> Lamp {
 }
 
 #[test]
+fn every_solar_phase_and_preview_use_the_same_default_and_saved_glow() {
+    let canvas = Canvas::new([341, 1280], [682.0, 2560.0]);
+    let day = SolarDay::FIXED_LOCAL;
+    let settings = Settings::default();
+    let default_glow = if cfg!(target_os = "windows") {
+        2.75
+    } else {
+        1.12
+    };
+    for (settings, glow, spread) in [
+        (settings, default_glow, 2.50),
+        (
+            Settings {
+                glow: 4.5,
+                glow_spread: 3.0,
+                ..settings
+            },
+            4.50,
+            3.00,
+        ),
+    ] {
+        for (phase, at) in SolarPhase::ALL
+            .into_iter()
+            .zip([day.rise, 43200.0, day.set, 0.0])
+        {
+            let look = settings.solar_looks[phase];
+            let (colors, intensity) = look.project(settings.intensity);
+            let expected = Uniforms::new(canvas, START_TIME, colors, intensity, glow)
+                .with_solar_glass()
+                .with_glow_spread(spread);
+            let preview =
+                settings.preview_uniforms(canvas, START_TIME, &mut Timeline::default(), look);
+            let scheduled = Settings {
+                follow_time: true,
+                ..settings
+            }
+            .uniforms(
+                canvas,
+                START_TIME,
+                &mut Timeline::default(),
+                Some((day, at)),
+            );
+            assert_eq!(
+                bytemuck::bytes_of(&preview),
+                bytemuck::bytes_of(&expected),
+                "{phase:?}"
+            );
+            assert_eq!(
+                bytemuck::bytes_of(&scheduled),
+                bytemuck::bytes_of(&expected),
+                "{phase:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn phase_drafts_are_visible_at_zero_motion_without_reaching_the_feed_or_pause() {
+    let ctx = egui::Context::default();
+    let mut lamp = fixture_lamp(&ctx);
+    lamp.settings.motion = 0.0;
+    let saved = lamp.settings;
+    let listener = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    lamp.publisher = Some(feed::Publisher::new(listener.local_addr().unwrap().port()).unwrap());
+    lamp.set_feed_enabled(true);
+    let target = Target::new(
+        &lamp.gpu.device,
+        "solar draft readback",
+        [240, 360],
+        wgpu::TextureUsages::COPY_SRC,
+    );
+    let normal = composite(&mut lamp, &ctx, &target, 0.0, vec![]);
+    let expected_feed = packet_pixels_with_extent(&listener, [120, 180]);
+    let owner = SettingsSurface::Separate;
+    let mut seen = vec![];
+    for (index, phase) in SolarPhase::ALL.into_iter().enumerate() {
+        lamp.solar_editors[owner as usize].phase = Some(phase);
+        lamp.preview_owner = Some(owner);
+        let timer = crate::test_timer::Timer::new().unwrap();
+        let delay = lamp.publisher.as_ref().unwrap().delay();
+        if !delay.is_zero() {
+            timer.wait(delay).unwrap();
+        }
+        let preview = composite(&mut lamp, &ctx, &target, index as f64 + 1.0, vec![]);
+        assert!(preview != normal && !seen.contains(&preview), "{phase:?}");
+        assert_eq!(
+            packet_pixels_with_extent(&listener, [120, 180]),
+            expected_feed
+        );
+        seen.push(preview);
+    }
+    let phase = SolarPhase::Night;
+    lamp.solar_editors[owner as usize].edit(
+        phase,
+        saved.solar_looks[phase],
+        SolarLook {
+            colors: [0x963716, 0x926754, 0xe27436, 0x351832],
+            brightness: 0.92,
+        },
+    );
+    assert!(!seen.contains(&composite(&mut lamp, &ctx, &target, 5.0, vec![])));
+    assert!(lamp.settings == saved);
+    assert_eq!(lamp.clock, START_TIME);
+    lamp.close_settings(owner);
+    assert_eq!(composite(&mut lamp, &ctx, &target, 6.0, vec![]), normal);
+    assert!(lamp.preview_frame.is_none());
+    assert_eq!(
+        lamp.solar_editors[owner as usize].look(phase, lamp.settings),
+        saved.solar_looks[phase]
+    );
+    lamp.solar_editors[owner as usize].phase = Some(phase);
+    lamp.preview_owner = Some(owner);
+    assert_ne!(composite(&mut lamp, &ctx, &target, 7.0, vec![]), normal);
+    lamp.set_playback(Mode::Paused);
+    assert!(lamp.preview_look().is_none());
+    assert_eq!(composite(&mut lamp, &ctx, &target, 8.0, vec![]), normal);
+}
+
+#[test]
+fn saving_both_editors_preserves_disjoint_fields_and_does_not_persist_launch_override() {
+    let ctx = egui::Context::default();
+    let mut lamp = fixture_lamp(&ctx);
+    let dir = std::env::temp_dir().join(format!("corner-lamp-looks-save-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = Cleanup(dir);
+    let path = Some(dir.0.join("appearance-v4.txt"));
+    let v3 =
+        "corner-lamp-appearance-v3\nffb35f,f16a36,ba3c57,441d32\nfalse\n0.82\n2.75\n0\n1\n2.5\n";
+    std::fs::write(dir.0.join("appearance-v3.txt"), v3).unwrap();
+    (lamp.appearance, lamp.settings) = Appearance::open(path.clone(), false);
+    lamp.solar_override = true;
+    assert!(lamp.effective_settings().follow_time && !lamp.settings.follow_time);
+    let phase = SolarPhase::Sunrise;
+    let original = lamp.settings.solar_looks[phase];
+    let mut inline = original;
+    inline.brightness = 0.73;
+    let mut separate = original;
+    separate.colors[3] = 0x38795b;
+    lamp.solar_editors[SettingsSurface::Inline as usize].edit(phase, original, inline);
+    lamp.solar_editors[SettingsSurface::Separate as usize].edit(phase, original, separate);
+    lamp.save_daily_looks(SettingsSurface::Separate);
+    assert_eq!(lamp.settings.solar_looks[phase], separate);
+    let mut expected = separate;
+    expected.brightness = inline.brightness;
+    assert_eq!(
+        lamp.solar_editors[SettingsSurface::Inline as usize].look(phase, lamp.settings),
+        expected
+    );
+    lamp.save_daily_looks(SettingsSurface::Inline);
+    assert!(lamp.effective_settings().follow_time);
+    let (reopened, saved) = Appearance::open(path, false);
+    assert!(reopened.error.is_none() && !saved.follow_time && saved == lamp.settings);
+    assert_eq!(saved.solar_looks[phase], expected);
+    assert_eq!(
+        std::fs::read_to_string(dir.0.join("appearance-v3.txt")).unwrap(),
+        v3
+    );
+    lamp.choose_palette_mode(false);
+    assert!(!lamp.effective_settings().follow_time);
+}
+
+#[test]
 fn separate_panel_edits_the_live_lamp_without_painting_or_closing_its_inline_controls() {
     let ctx = egui::Context::default();
     let mut lamp = fixture_lamp(&ctx);
@@ -123,7 +294,7 @@ fn separate_panel_edits_the_live_lamp_without_painting_or_closing_its_inline_con
     let pause = label(&first.shapes, "Paused");
     frame(vec![egui::Event::PointerMoved(pause), pointer(pause, true)]);
     let (paused, _) = frame(vec![pointer(pause, false)]);
-    let follow = label(&paused.shapes, "Follow local time (fixed hours)");
+    let follow = label(&paused.shapes, "Follow the sun");
     frame(vec![
         egui::Event::PointerMoved(follow),
         pointer(follow, true),
@@ -599,8 +770,12 @@ fn composite(
         })
     {
         assert_eq!(jobs.len(), 2, "only artwork and its compositor marker");
+        let texture = lamp.preview_frame.as_ref().map_or_else(
+            || lamp.art[lamp.selected.unwrap()].texture,
+            |frame| frame.texture,
+        );
         assert!(matches!(&jobs[0].primitive,
-            egui::epaint::Primitive::Mesh(mesh) if mesh.texture_id == lamp.art[lamp.selected.unwrap()].texture));
+            egui::epaint::Primitive::Mesh(mesh) if mesh.texture_id == texture));
     }
     let screen = egui_wgpu::ScreenDescriptor {
         size_in_pixels: target.size,

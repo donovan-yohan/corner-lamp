@@ -10,6 +10,7 @@ mod appearance;
 mod pacing;
 #[cfg(any(target_os = "windows", test))]
 mod preferences;
+mod settings_ui;
 #[cfg(target_os = "windows")]
 mod tray;
 
@@ -27,7 +28,8 @@ use crate::{
     gpu::{Base, FeedCapture, Gpu},
     playback::Mode,
     scene::{
-        self, Canvas, DEFAULT_GLOW, DEFAULT_INTENSITY, NOMINAL_TANK, PRESETS, START_TIME, Uniforms,
+        self, Canvas, DEFAULT_INTENSITY, NOMINAL_TANK, PRESETS, START_TIME, SolarLook, SolarPhase,
+        Uniforms,
     },
     solar::{self, Location, SolarDay},
     startup::{self, Startup},
@@ -71,10 +73,8 @@ pub fn launch(launch: Launch) -> Result<()> {
     })?;
     let (startup, error) = Startup::load();
     let solar_override = launch.solar_location.is_some();
-    let (solar_location, solar_error) = match (launch.solar_location, startup::platform_directory())
-    {
-        (Some(location), _) => (Some(location), None),
-        (None, Some(directory)) => {
+    let (saved_solar_location, solar_error) = match startup::platform_directory() {
+        Some(directory) => {
             match Location::read(&directory.join("Corner Lamp").join("solar-location.txt")) {
                 Ok(location) => (location, None),
                 Err(error) => (
@@ -83,8 +83,9 @@ pub fn launch(launch: Launch) -> Result<()> {
                 ),
             }
         }
-        (None, None) => (None, None),
+        None => (None, None),
     };
+    let solar_location = launch.solar_location.or(saved_solar_location);
     let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
     setup.power_preference = wgpu::PowerPreference::LowPower;
     let options = eframe::NativeOptions {
@@ -112,10 +113,10 @@ pub fn launch(launch: Launch) -> Result<()> {
             lamp.feed_wanted |= startup.feed;
             lamp.startup = startup;
             lamp.startup_error = error;
-            (lamp.appearance, lamp.settings) =
-                Appearance::load(solar_location.is_some(), solar_override);
+            (lamp.appearance, lamp.settings) = Appearance::load(saved_solar_location.is_some());
+            lamp.solar_override = solar_override;
             lamp.solar_clock = solar::Clock::new(solar_location);
-            lamp.solar_error = solar_error;
+            lamp.solar_error = if solar_override { None } else { solar_error };
             #[cfg(target_os = "windows")]
             let lamp = preferences::DesktopApp::new(lamp, &cc.egui_ctx, playback);
             Ok(Box::new(lamp))
@@ -127,10 +128,12 @@ pub fn launch(launch: Launch) -> Result<()> {
 #[derive(Clone, Copy, PartialEq)]
 struct Settings {
     palette: [u32; 4],
+    solar_looks: scene::SolarLooks,
     follow_time: bool,
     intensity: f32,
     saturation: f32,
     glow: f32,
+    glow_spread: f32,
     motion: f32,
 }
 
@@ -138,10 +141,15 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             palette: PRESETS[0].colors,
+            solar_looks: scene::SolarLooks::default(),
             follow_time: false,
             intensity: DEFAULT_INTENSITY,
             saturation: scene::DEFAULT_SATURATION,
-            glow: DEFAULT_GLOW,
+            #[cfg(target_os = "windows")]
+            glow: scene::WINDOWS_DEFAULT_GLOW,
+            #[cfg(not(target_os = "windows"))]
+            glow: scene::DEFAULT_GLOW,
+            glow_spread: scene::DEFAULT_GLOW_SPREAD,
             motion: 1.0,
         }
     }
@@ -162,14 +170,38 @@ impl Settings {
                     f64::from(chrono::Local::now().num_seconds_from_midnight()),
                 )
             });
-            scene::solar_palette(day, at, self.intensity)
+            self.solar_looks.at(day, at, self.intensity)
         } else {
             (scene::colors(self.palette), self.intensity)
         };
+        self.shade(canvas, clock, timeline, colors, intensity, self.follow_time)
+    }
+
+    fn preview_uniforms(
+        self,
+        canvas: Canvas,
+        clock: f64,
+        timeline: &mut Timeline,
+        look: SolarLook,
+    ) -> Uniforms {
+        let (colors, intensity) = look.project(self.intensity);
+        self.shade(canvas, clock, timeline, colors, intensity, true)
+    }
+
+    fn shade(
+        self,
+        canvas: Canvas,
+        clock: f64,
+        timeline: &mut Timeline,
+        colors: [[f32; 4]; 4],
+        intensity: f32,
+        solar_glass: bool,
+    ) -> Uniforms {
         let uniforms =
             Uniforms::with_timeline(canvas, clock, colors, intensity, self.glow, timeline)
-                .with_saturation(self.saturation);
-        if self.follow_time {
+                .with_saturation(self.saturation)
+                .with_glow_spread(self.glow_spread);
+        if solar_glass {
             uniforms.with_solar_glass()
         } else {
             uniforms
@@ -189,6 +221,66 @@ struct ArtFrame {
     canvas: Canvas,
     clock: f64,
     timeline: Timeline,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsSurface {
+    Inline,
+    #[cfg(any(target_os = "windows", test))]
+    Separate,
+}
+
+#[derive(Default)]
+struct SolarEditor {
+    editing: bool,
+    phase: Option<SolarPhase>,
+    drafts: [Option<SolarDraft>; 4],
+}
+
+#[derive(Clone, Copy)]
+struct SolarDraft {
+    original: SolarLook,
+    edited: SolarLook,
+}
+
+impl SolarDraft {
+    fn apply(self, mut saved: SolarLook) -> SolarLook {
+        for (index, color) in saved.colors.iter_mut().enumerate() {
+            if self.edited.colors[index] != self.original.colors[index] {
+                *color = self.edited.colors[index];
+            }
+        }
+        if self.edited.brightness != self.original.brightness {
+            saved.brightness = self.edited.brightness;
+        }
+        saved
+    }
+}
+
+impl SolarEditor {
+    fn look(&self, phase: SolarPhase, settings: Settings) -> SolarLook {
+        let saved = settings.solar_looks[phase];
+        self.drafts[phase as usize].map_or(saved, |draft| draft.apply(saved))
+    }
+
+    fn edit(&mut self, phase: SolarPhase, original: SolarLook, edited: SolarLook) {
+        self.drafts[phase as usize] =
+            (original != edited).then_some(SolarDraft { original, edited });
+    }
+}
+
+#[derive(PartialEq)]
+struct PreviewKey {
+    canvas: Canvas,
+    clock: f64,
+    look: SolarLook,
+    optics: [f32; 4],
+}
+
+struct PreviewFrame {
+    key: PreviewKey,
+    base: Base,
+    texture: egui::TextureId,
 }
 
 // egui-wgpu calls paint only after it acquires a drawable surface (prepare
@@ -217,6 +309,9 @@ struct Lamp {
     resume_origin: Option<(f64, Timeline)>,
     settings: Settings,
     appearance: Appearance,
+    solar_editors: [SolarEditor; 2],
+    preview_owner: Option<SettingsSurface>,
+    preview_frame: Option<PreviewFrame>,
     last_settings: Settings,
     last_canvas: Option<Canvas>,
     clock: f64,
@@ -233,6 +328,7 @@ struct Lamp {
     startup_error: Option<String>,
     display_error: Option<String>,
     solar_clock: solar::Clock,
+    solar_override: bool,
     solar_error: Option<String>,
     feed_wanted: bool,
     feed_extent: [u32; 2],
@@ -255,13 +351,18 @@ struct Work {
 impl Lamp {
     #[cfg(any(target_os = "windows", test))]
     fn preferences_panel(&mut self, ui: &mut egui::Ui, window: Option<&Window>) -> bool {
+        let height = (ui.available_height() - 26.0).max(200.0);
         egui::CentralPanel::default()
+            .frame(settings_ui::frame())
             .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .show(ui, |ui| {
-                        self.panel(ui, window, window.is_some_and(|w| w.fullscreen().is_some()))
-                    })
-                    .inner
+                settings_ui::show(
+                    self,
+                    ui,
+                    window,
+                    window.is_some_and(|w| w.fullscreen().is_some()),
+                    SettingsSurface::Separate,
+                    height,
+                )
             })
             .inner
     }
@@ -269,7 +370,7 @@ impl Lamp {
     #[cfg(target_os = "windows")]
     fn control_status(&self, window: Option<&Window>) -> impl PartialEq + use<> {
         (
-            self.settings,
+            self.effective_settings(),
             self.playback,
             self.feed_wanted,
             self.monitor.clone(),
@@ -279,6 +380,7 @@ impl Lamp {
             self.display_error.clone(),
             self.appearance.error.clone(),
             self.feed_error.clone(),
+            (self.preview_owner, self.preview_look()),
         )
     }
 
@@ -319,6 +421,9 @@ impl Lamp {
             resume_origin: None,
             settings: Settings::default(),
             appearance: Appearance::default(),
+            solar_editors: Default::default(),
+            preview_owner: None,
+            preview_frame: None,
             last_settings: Settings::default(),
             last_canvas: None,
             clock: START_TIME,
@@ -335,6 +440,7 @@ impl Lamp {
             startup_error: None,
             display_error: None,
             solar_clock: solar::Clock::default(),
+            solar_override: false,
             solar_error: None,
             feed_wanted: launch.feed,
             feed_extent: render_size(egui::vec2(NOMINAL_TANK[0], NOMINAL_TANK[1]), 1.0),
@@ -351,10 +457,102 @@ impl Lamp {
         self.composited.load(Ordering::Acquire).checked_sub(1)
     }
 
+    fn effective_settings(&self) -> Settings {
+        Settings {
+            follow_time: self.solar_override || self.settings.follow_time,
+            ..self.settings
+        }
+    }
+
+    fn choose_palette_mode(&mut self, follow_time: bool) {
+        self.solar_override = false;
+        self.settings.follow_time = follow_time;
+    }
+
+    fn save_daily_looks(&mut self, owner: SettingsSurface) {
+        let editor = &mut self.solar_editors[owner as usize];
+        let mut next = self.settings;
+        for phase in SolarPhase::ALL {
+            next.solar_looks[phase] = editor.look(phase, self.settings);
+        }
+        if self.appearance.save(next) {
+            self.settings = next;
+            editor.drafts = [None; 4];
+        }
+    }
+
+    fn preview_look(&self) -> Option<SolarLook> {
+        let editor = &self.solar_editors[self.preview_owner? as usize];
+        Some(editor.look(editor.phase?, self.settings))
+    }
+
+    fn close_settings(&mut self, owner: SettingsSurface) {
+        self.solar_editors[owner as usize] = SolarEditor::default();
+        if self.preview_owner == Some(owner) {
+            self.preview_owner = None;
+        }
+    }
+
+    fn paint_preview(&mut self) -> Option<egui::TextureId> {
+        let Some((index, look)) = self.selected.zip(self.preview_look()) else {
+            if let Some(frame) = self.preview_frame.take() {
+                self.render_state
+                    .renderer
+                    .write()
+                    .free_texture(&frame.texture);
+            }
+            return None;
+        };
+        let frame = self.art[index].frame.as_ref().unwrap();
+        let settings = self.settings;
+        let key = PreviewKey {
+            canvas: frame.canvas,
+            clock: frame.clock,
+            look,
+            optics: [
+                settings.intensity,
+                settings.saturation,
+                settings.glow,
+                settings.glow_spread,
+            ],
+        };
+        if let Some(prev) = &self.preview_frame
+            && prev.key == key
+        {
+            return Some(prev.texture);
+        }
+        let (base, texture) = match self.preview_frame.take() {
+            Some(prev) if prev.base.target.size == key.canvas.raster => (prev.base, prev.texture),
+            other => {
+                let base = self.gpu.new_base(key.canvas.raster);
+                let mut renderer = self.render_state.renderer.write();
+                if let Some(prev) = other {
+                    renderer.free_texture(&prev.texture);
+                }
+                let texture = renderer.register_native_texture(
+                    &self.gpu.device,
+                    &base.target.view,
+                    wgpu::FilterMode::Linear,
+                );
+                (base, texture)
+            }
+        };
+        let uniforms =
+            settings.preview_uniforms(key.canvas, key.clock, &mut frame.timeline.clone(), look);
+        // Submit after the saved artwork so the shared uniform buffer cannot
+        // color a feed sample or become a retained Paused frame.
+        let mut encoder = self.gpu.encoder();
+        self.gpu.draw_lamp(&mut encoder, &base, &uniforms);
+        self.gpu.queue.submit([encoder.finish()]);
+        self.preview_frame = Some(PreviewFrame { key, base, texture });
+        Some(texture)
+    }
+
     fn set_playback(&mut self, mode: Mode) {
         if mode == self.playback {
             return;
         }
+        self.preview_owner = None;
         if self.playback == Mode::Running {
             // There can be a newer render whose surface pass was skipped.
             // Pause/resume must begin at the frame we actually composed.
@@ -480,7 +678,8 @@ impl Lamp {
         }
         let now = Instant::now();
         let busy = self.art_busy.load(Ordering::Acquire);
-        let animated = self.settings.motion > 0.0;
+        let settings = self.effective_settings();
+        let animated = settings.motion > 0.0;
         let animation_due = animated && self.next_animation.is_none_or(|at| now >= at);
         if animation_due {
             if let Some(last) = self.last_animation_attempt.replace(now) {
@@ -504,9 +703,9 @@ impl Lamp {
             .map_or(Duration::ZERO, |last| now.saturating_duration_since(last));
         let draw = self.last_paint.is_none()
             || self.last_canvas != Some(canvas)
-            || self.last_settings != self.settings
+            || self.last_settings != settings
             || animation_due
-            || (self.settings.follow_time && elapsed >= PALETTE_TICK);
+            || (settings.follow_time && elapsed >= PALETTE_TICK);
         let sample = self.capture.as_ref().is_some_and(|c| !c.readback.pending())
             && self.publisher.as_ref().is_some_and(|p| p.delay().is_zero());
         if !busy && (draw || sample) {
@@ -533,10 +732,9 @@ impl Lamp {
                     // real stall doesn't make the wax teleport to catch up.
                     let limit =
                         (quality.period + quality.period / 2).max(Duration::from_millis(80));
-                    self.clock +=
-                        elapsed.min(limit).as_secs_f64() * f64::from(self.settings.motion);
+                    self.clock += elapsed.min(limit).as_secs_f64() * f64::from(settings.motion);
                 }
-                let solar = if self.settings.follow_time && self.solar_clock.configured() {
+                let solar = if settings.follow_time && self.solar_clock.configured() {
                     let at = chrono::Utc::now().timestamp() as f64;
                     self.solar_clock.day(at).map(|day| (day, at))
                 } else {
@@ -545,9 +743,7 @@ impl Lamp {
                 self.gpu.draw_lamp(
                     &mut encoder,
                     &slot.base,
-                    &self
-                        .settings
-                        .uniforms(canvas, self.clock, &mut self.timeline, solar),
+                    &settings.uniforms(canvas, self.clock, &mut self.timeline, solar),
                 );
                 slot.frame = Some(ArtFrame {
                     canvas,
@@ -555,7 +751,7 @@ impl Lamp {
                     timeline: self.timeline.clone(),
                 });
                 self.selected = Some(index);
-                self.last_settings = self.settings;
+                self.last_settings = settings;
                 self.last_canvas = Some(canvas);
                 self.last_paint = Some(now);
             }
@@ -596,7 +792,7 @@ impl Lamp {
         } else {
             if busy && (draw || sample) {
                 ctx.request_repaint_after(RETRY_TICK);
-            } else if self.settings.follow_time {
+            } else if settings.follow_time {
                 ctx.request_repaint_after(until_paint(PALETTE_TICK));
             }
             if let (Some(capture), Some(publisher)) = (&self.capture, &self.publisher) {
@@ -666,164 +862,28 @@ impl Lamp {
         if !self.controls {
             return;
         }
-        egui::Window::new("Corner Lamp")
+        let extent = ctx.content_rect().size();
+        let width = (extent.x - 44.0).clamp(166.0, 328.0);
+        let limit = if self.solar_editors[SettingsSurface::Inline as usize].editing {
+            348.0
+        } else {
+            540.0
+        };
+        let height = (extent.y - 58.0).clamp(210.0, limit);
+        egui::Window::new("Corner Lamp Settings")
             .anchor(egui::Align2::RIGHT_BOTTOM, [-12.0, -12.0])
+            .frame(settings_ui::frame())
+            .title_bar(false)
             .collapsible(false)
             .resizable(false)
-            .default_width(246.0)
+            .fixed_size([width, height])
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical()
-                    .max_height((ctx.content_rect().height() - 64.0).max(80.0))
-                    .show(ui, |ui| {
-                        if self.panel(ui, window, full) {
-                            self.controls = false;
-                        }
-                        ui.small(format!(
-                            "{}: controls   ·   F11: full screen",
-                            ui.ctx().format_shortcut(&CONTROLS_SHORTCUT)
-                        ));
-                    });
+                if settings_ui::show(self, ui, window, full, SettingsSurface::Inline, height) {
+                    self.controls = false;
+                }
             });
     }
 
-    // The same widgets and persistence for the inline controls and the separate viewport.
-    // Return Done to the presenting surface; it must not close the other one.
-    fn panel(&mut self, ui: &mut egui::Ui, window: Option<&Window>, full: bool) -> bool {
-        let mut mode = self.playback;
-        ui.label("Playback");
-        ui.horizontal(|ui| {
-            for choice in Mode::ALL {
-                ui.selectable_value(&mut mode, choice, choice.label());
-            }
-        });
-        self.set_playback(mode);
-        ui.separator();
-        let previous = self.settings;
-        let selection = PRESETS
-            .iter()
-            .find(|p| p.colors == self.settings.palette)
-            .map_or("Custom palette", |p| p.title);
-        egui::ComboBox::from_id_salt("palettes")
-            .width(180.0)
-            .selected_text(selection)
-            .show_ui(ui, |ui| {
-                for p in PRESETS {
-                    if ui.selectable_label(p.title == selection, p.title).clicked() {
-                        self.settings.palette = p.colors;
-                        self.settings.follow_time = false;
-                    }
-                }
-            });
-        let source = if self.solar_clock.configured() {
-            "Follow the sun"
-        } else {
-            "Follow local time (fixed hours)"
-        };
-        ui.checkbox(&mut self.settings.follow_time, source);
-        if let Some(error) = &self.solar_error {
-            ui.colored_label(egui::Color32::LIGHT_RED, error);
-        }
-        for (index, label) in ["Base wax", "Middle wax", "Crown wax", "Glass tint"]
-            .into_iter()
-            .enumerate()
-        {
-            ui.horizontal(|ui| {
-                let mut color = scene::rgb(self.settings.palette[index]);
-                if ui.color_edit_button_srgb(&mut color).changed() {
-                    self.settings.palette[index] =
-                        u32::from_be_bytes([0, color[0], color[1], color[2]]);
-                    self.settings.follow_time = false;
-                }
-                ui.label(label);
-            });
-        }
-        for (label, value, range) in [
-            ("Intensity", &mut self.settings.intensity, 0.2..=1.0),
-            (
-                "Saturation",
-                &mut self.settings.saturation,
-                scene::DEFAULT_SATURATION..=scene::MAX_SATURATION,
-            ),
-            ("Glow", &mut self.settings.glow, 0.0..=1.5),
-            ("Motion", &mut self.settings.motion, 0.0..=1.5),
-        ] {
-            ui.add(
-                egui::Slider::new(value, range)
-                    .step_by(0.01)
-                    .fixed_decimals(2)
-                    .text(label),
-            );
-        }
-        if self.settings != previous {
-            self.appearance.edited(self.settings, Instant::now());
-        }
-        if let Some(err) = &self.appearance.error {
-            ui.colored_label(egui::Color32::LIGHT_RED, err);
-        }
-        ui.separator();
-        let mut feed = self.feed_wanted;
-        if ui
-            .checkbox(&mut feed, "Publish lamp colors to Desktop Ambient")
-            .changed()
-            && self.save_startup(self.startup.fullscreen_on.clone(), feed)
-        {
-            self.set_feed_enabled(feed);
-        }
-        if let Some(err) = &self.feed_error {
-            ui.colored_label(egui::Color32::LIGHT_RED, err);
-        }
-        if let Some(window) = window {
-            let monitors: Vec<_> = window.available_monitors().collect();
-            let label = |index: usize, monitor: &MonitorHandle| {
-                let size = monitor.size();
-                format!(
-                    "{} · {} · {}×{}",
-                    index + 1,
-                    monitor.name().as_deref().unwrap_or("Display"),
-                    size.width,
-                    size.height
-                )
-            };
-            let selected = self
-                .monitor
-                .as_ref()
-                .and_then(|m| monitors.iter().position(|a| a == m).map(|i| label(i, m)));
-            ui.add_enabled_ui(!full, |ui| {
-                egui::ComboBox::from_id_salt("display")
-                    .width(180.0)
-                    .selected_text(selected.as_deref().unwrap_or("Current display"))
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.monitor, None, "Current display");
-                        for (i, monitor) in monitors.iter().enumerate() {
-                            let name = label(i, monitor);
-                            ui.selectable_value(&mut self.monitor, Some(monitor.clone()), name);
-                        }
-                    });
-            });
-            self.startup_controls(ui, &monitors, label);
-        }
-        if let Some(err) = &self.startup_error {
-            ui.colored_label(egui::Color32::LIGHT_RED, err);
-        }
-        if let Some(err) = &self.display_error {
-            ui.colored_label(egui::Color32::LIGHT_RED, err);
-        }
-        ui.horizontal(|ui| {
-            if let Some(window) = window
-                && ui
-                    .button(if full {
-                        "Exit full screen"
-                    } else {
-                        "Full screen"
-                    })
-                    .clicked()
-            {
-                self.set_fullscreen(window, !full);
-            }
-            ui.button("Done").clicked()
-        })
-        .inner
-    }
     fn startup_controls(
         &mut self,
         ui: &mut egui::Ui,
@@ -912,6 +972,7 @@ impl Lamp {
                 i.key_pressed(egui::Key::F11),
             )
         });
+        let escape = escape && !egui::Popup::is_any_open(&ctx);
         if toggle {
             self.controls = !self.controls;
         }
@@ -929,10 +990,14 @@ impl Lamp {
             window,
             window.is_some_and(|w| w.fullscreen().is_some()),
         );
+        if !self.controls {
+            self.close_settings(SettingsSurface::Inline);
+        }
         if let Some(wait) = self.appearance.tick(Instant::now()) {
             ctx.request_repaint_after(wait);
         }
         self.paint_art(&ctx, rect.size(), ctx.pixels_per_point());
+        let preview_texture = self.paint_preview();
         let painter = ui.painter();
         if let Some(index) = self.selected {
             let slot = &self.art[index];
@@ -948,7 +1013,7 @@ impl Lamp {
                 egui::Rect::from_center_size(rect.center(), scale * original)
             };
             painter.image(
-                slot.texture,
+                preview_texture.unwrap_or(slot.texture),
                 artwork_rect,
                 egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
                 egui::Color32::WHITE,

@@ -213,6 +213,7 @@ fn source_draw_slot(i: u32, pitch: vec2f) -> u32 {
 struct Wax {
     distance: f32,
     radiance: vec3f,
+    bloom: vec3f,
 };
 
 fn liquid_wax(p: vec2f, pitch: vec2f, scatter: bool) -> Wax {
@@ -222,6 +223,12 @@ fn liquid_wax(p: vec2f, pitch: vec2f, scatter: bool) -> Wax {
     var closest = bed;
     var second = 1e3;
     var radiance = vec3f(0.0);
+    var bloom = vec3f(0.0);
+    let glow_spread = scene.grade.z;
+    let bloom_gain = smoothstep(1.0, 3.0, glow_spread);
+    let bloom_core = .076 * glow_spread;
+    let bloom_tail = .29 * glow_spread;
+    let bloom_reach = .74 * glow_spread;
     if (scatter) {
         radiance = pigment(scene.colors[0].rgb) * (.135 * soft(bed, .105) + .059 * soft(bed, .245));
     }
@@ -242,10 +249,12 @@ fn liquid_wax(p: vec2f, pitch: vec2f, scatter: bool) -> Wax {
         let from_pool = i < 2u && owned < FLOW_COUNT;
         let source_recoil = owned >= SOURCE_HALF_START && owned < TETHER_END;
         var tip = vec2f(0.0);
+        var owns_contour = true;
         if (from_pool || owned == i) {
             if (source_recoil && !from_pool) { continue; }
             tip = draw_end(scene.currents[owned], source_recoil);
-            if (!source_recoil && ((source_sign * (p.y - tip.y) <= 0.0) != from_pool)) { continue; }
+            owns_contour = source_recoil || ((source_sign * (p.y - tip.y) <= 0.0) == from_pool);
+            if (!owns_contour && !from_pool) { continue; }
         }
         var pull = vec2f(0.0);
         if (i >= 2u && i < TETHER_START) {
@@ -255,16 +264,22 @@ fn liquid_wax(p: vec2f, pitch: vec2f, scatter: bool) -> Wax {
         let limits = vec2f(2.12 * size.x + lean, size.y * (1.0 + max(0.0, pull.x)));
         let y_bound = select(abs(delta.y) - limits.y, max(-source_sign * delta.y - limits.y, source_sign * (p.y - tip.y)), from_pool);
         let outside = max(abs(delta.x) - limits.x, y_bound);
-        if (outside > select(.12, .75, scatter)) { continue; }
+        let close_support = owns_contour && outside <= select(.12, .75, scatter);
+        // A reservoir keeps emitting past its neck's contour handoff. Use
+        // the mass's own bounds, not the neck tip's one-sided gate.
+        let outer_bound = max(abs(delta.x) - limits.x, abs(delta.y) - limits.y);
+        let wide_support = scatter && bloom_gain > 0.0 && !tether
+            && min(size.x, size.y) > .045 && outer_bound < bloom_reach;
+        if (!close_support && !wide_support) { continue; }
         // Fade the pinched waist out of the field, including contact, before
         // its cross-section disappears into a single sampled column.
         let waist_width = select(size.x, tether_waist(body), tether && !recoil);
         let footprint = min(waist_width / pitch.x, size.y / pitch.y);
         let coverage = smoothstep(.12, .92, footprint);
         if (coverage <= 0.0) { continue; }
-        var d: f32;
+        var d = 1e3;
         var emission = 1.0;
-        if (from_pool) {
+        if (from_pool && close_support) {
             let width = select(tether_waist(scene.currents[owned]), 0.0, source_recoil);
             let profile = reservoir_draw(p, body, tip, source_sign, width, source_recoil);
             d = profile.x;
@@ -282,17 +297,19 @@ fn liquid_wax(p: vec2f, pitch: vec2f, scatter: bool) -> Wax {
             // A long filament is not a large emitter. Scale both halo widths
             // and brightness with its local cross-section, not its length.
             emission = smoothstep(.004, .065, profile.y);
-        } else {
+        } else if (!from_pool) {
             d = flow_distance(delta, size, contour, pull);
         }
         if (coverage < 1.0) {
             d = mix(max(d, -min(size.x, size.y)), d, coverage) + (1.0 - coverage) * .19;
         }
-        second = min(second, max(closest, d));
-        closest = min(closest, d);
-        if (scatter && d < .68) {
+        if (close_support) {
+            second = min(second, max(closest, d));
+            closest = min(closest, d);
+        }
+        let close_scatter = scatter && close_support && d < .68;
+        if (close_scatter) {
             let gap = max(0.0, d);
-            let taper = (1.0 - smoothstep(.45, .68, gap)) * (1.0 - smoothstep(.55, .75, outside));
             var glow_y = body.bounds.y;
             if (from_pool && !source_recoil || owned == i) {
                 glow_y = mix(tip.y, glow_y, smoothstep(0.0, .8, abs(tip.y - p.y)));
@@ -301,10 +318,30 @@ fn liquid_wax(p: vec2f, pitch: vec2f, scatter: bool) -> Wax {
             let glow_color = mix(dye, vec3f(.99, .39, .235), .10);
             // A close halo hugs the actual silhouette. A wider, softer lobe
             // falls into the surrounding liquid; emitters add in open space.
+            let taper = (1.0 - smoothstep(.45, .68, gap)) * (1.0 - smoothstep(.55, .75, outside));
             let spread = select(1.0, mix(.30, 1.0, emission), tether || from_pool);
             let energy = .252 * soft(gap, .138 * spread) + .071 * soft(gap, .315 * spread);
             let strength = select(smoothstep(.015, .14, sqrt(size.x * size.y)), emission, tether || from_pool);
             radiance += glow_color * energy * taper * coverage * strength;
+        }
+        if (wide_support) {
+            // The thick pool carries its own light through the draw; don't
+            // turn the extended, tapering neck into a wide area emitter.
+            var bloom_distance = d;
+            if (from_pool) {
+                bloom_distance = flow_distance(delta, size, contour, vec2f(0.0));
+            }
+            let gap = max(0.0, bloom_distance);
+            if (gap < bloom_reach) {
+                let taper = 1.0 - smoothstep(.64 * bloom_reach, bloom_reach, gap);
+                let body_gain = smoothstep(.045, .24, min(size.x, size.y));
+                // Nonzero falloff right at the rim, plus a weaker, longer
+                // tail. A single broad Gaussian flattens into a bright band.
+                let profile = .61 * exp2(-gap / bloom_core) + .39 * exp2(-gap / bloom_tail);
+                let glow_y = sat(body.bounds.y / scene.optics.z);
+                let halo_color = mix(pigment(palette(glow_y)), vec3f(.99, .39, .235), .10);
+                bloom += halo_color * (.265 * bloom_gain * profile * taper * coverage * body_gain);
+            }
         }
     }
     // A symmetric contact blend closes the neck between approaching shapes.
@@ -313,7 +350,7 @@ fn liquid_wax(p: vec2f, pitch: vec2f, scatter: bool) -> Wax {
     let blend = sat(1.0 - (second - closest) / join);
     // Keep the contact strength at equal distances, but fade its curvature
     // to zero as it meets the unblended body contour.
-    return Wax(closest - .25 * join * blend * blend * blend * (2.0 - blend), radiance);
+    return Wax(closest - .25 * join * blend * blend * blend * (2.0 - blend), radiance, bloom);
 }
 
 // Quadratic B-spline footprint. Across pixel centers the weights sum to one
@@ -427,7 +464,9 @@ fn air_optics(p: vec2f, pitch: vec2f, heater: f32) -> vec2f {
     // Let wax glow along its contour without washing its pigment over the whole tank.
     let near_wax = 1.0 - smoothstep(.008, .10, field.distance);
     let spill = select(1.0, mix(.035, .50, near_wax), solar_glass);
-    let haze = glow * (field.radiance * spill + base * (select(.027, .004, solar_glass) * heater));
+    // Bloom is explicit reach, not extra contour light under the solar spill gate.
+    let haze = glow * (field.radiance * spill + field.bloom * select(1.0, .78, solar_glass)
+        + base * (select(.027, .004, solar_glass) * heater));
     let lit_liquid = liquid + light * air.x - liquid * min(.25, air.y)
         + haze / (1.0 + 1.38 * dot(haze, vec3f(.2126, .7152, .0722)));
     // Illuminated wax, not a hard-lit surface. A broad transmission term

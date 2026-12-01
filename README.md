@@ -33,7 +33,9 @@ The window targets 30 FPS. Sustained late redraws or unfinished artwork submissi
 
 The Rust motion model circulates a conserved wax budget between two reservoirs. Some draws are stickier than others: they feed a longer, slower lobe and keep its neck visible longer, taking more wax when the reservoir has room. Lower-adhesion drops sever sooner. Large bodies ease into a slow drift; smaller drops can kick away from the neck and settle into a cruise. Either end can shed a second, smaller parcel once its leading one clears the mouth. The reservoirs also skip some secondary launches, leaving more wax for a larger lobe. Rising and falling parcels squash and recoil against each other, then return their wax on arrival. It is a reduced-order model, not a full two-fluid simulation. The GPU draws the resulting shapes as one continuous field. Color changes gradually with height, not with a shaded plane across each form.
 
-**Glow** controls a colored halo along the actual contours and a softer spread into the liquid. Nearby emitters add their light outside the wax without changing its interior pigment. Pin glints, translucent pearls, broken glints, and occasional larger bubbles with lit arcs drift behind the wax at different speeds.
+**Glow** controls a colored halo along the actual contours and a softer spread into the liquid. It ranges from `0.00` (off) to `4.50`. With no saved appearance, Windows starts at `2.75` and macOS starts at `1.12`. Existing saved values are kept. Nearby emitters add their light outside the wax without changing its interior pigment. Pin glints, translucent pearls, broken glints, and occasional larger bubbles with lit arcs drift behind the wax at different speeds.
+
+**Glow spread** controls how far the soft outer bloom reaches into the glass, including in Follow the sun. `1.00` keeps the tighter halo; `2.50` is the default; `3.00` is the widest. Both settings are remembered. Glow at `0.00` also turns off the outer bloom.
 
 **Saturation** starts at `1.0` (original color). Try `1.5` on a display that looks washed out. It adjusts the finished color rather than the lamp intensity, works with manual palettes and Follow the sun, and is remembered. The optional Desktop Ambient feed follows the rendered color. To compare without changing preferences, add `--saturation 1.5` to a `--preview` command.
 
@@ -60,6 +62,10 @@ The local transport is `\\.\pipe\CornerLamp.Playback.v1.<session>.<logon-sid>` (
 
 **Follow the sun** is an opt-in, standalone mode. It uses a city-level latitude and longitude to estimate sunrise and sunset on the device. There are no API requests, location permissions, or Aether dependencies. The lamp and its Desktop Ambient feed get the same palette.
 
+Open **Edit daily looks** in Settings to customize Sunrise, Day, Sunset, and Night. Each look has three wax colors, a glass tint, and a brightness multiplier. **Reset this look** restores the selected look's original values in the editor. **Preview on lamp** pins the selected look while the lamp is running, without changing its saved mode or the Desktop Ambient feed. Use **Save looks** to keep edits; closing Settings discards unsaved changes and restores normal playback colors. Existing appearance files are read as before, and the app writes `appearance-v4.txt` only after an edit.
+
+All four daily looks and their previews share the lamp's **Glow** and **Glow spread** settings. On Windows, the defaults are `2.75` and `2.50`; saved values are kept. Resetting an individual look does not reset these shared controls.
+
 - **Sunrise:** orange wax below, sky-blue wax above, with rose-pink glass.
 - **Day:** yellow-green and jade wax with dark mustard-yellow glass.
 - **Sunset:** orange, magenta and violet wax with dark red-orange glass.
@@ -67,7 +73,7 @@ The local transport is `\\.\pipe\CornerLamp.Playback.v1.<session>.<logon-sid>` (
 
 The sunrise and sunset palettes peak at the calculated events. Each eases in and out over 90 minutes on either side, shortened on unusually short days or nights. Hue blends take the short path around the color wheel so the wax stays saturated. The motion speed and saved display do not change. Calculations use UTC and a location-based solar date, not the computer's time zone. They are approximate and do not model local terrain or clouds.
 
-Try it for one launch with `corner-lamp --solar-location 43.65,-79.38` (Toronto example). To use a location at sign-in too, save one `latitude,longitude` line in `%LOCALAPPDATA%\Corner Lamp\solar-location.txt` on Windows, or `~/Library/Application Support/Corner Lamp/solar-location.txt` on macOS, then relaunch. Latitude must be from −65 to +65; the current schedule assumes a daily rise and set. Longitude is −180 to +180, negative west of Greenwich. With no saved appearance, a valid location enables **Follow the sun** by default. After that, the checkbox and manual palette choice are remembered. With no valid location, the follow setting uses local fixed hours (07:00 and 19:00) instead of calculated solar times.
+Try it for one launch with `corner-lamp --solar-location 43.65,-79.38` (Toronto example). To use a location at sign-in too, save one `latitude,longitude` line in `%LOCALAPPDATA%\Corner Lamp\solar-location.txt` on Windows, or `~/Library/Application Support/Corner Lamp/solar-location.txt` on macOS, then relaunch. Latitude must be from −65 to +65; the current schedule assumes a daily rise and set. Longitude is −180 to +180, negative west of Greenwich. With no saved appearance, a valid location enables **Follow the sun** by default. After that, the selected mode and manual palette are remembered. With no valid location, the follow setting uses local fixed hours (07:00 and 19:00) instead of calculated solar times.
 
 Review a specific solar moment without moving the simulation clock or changing the running app:
 

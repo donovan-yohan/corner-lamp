@@ -7,6 +7,7 @@ struct Flow {
 
 const FLOW_COUNT = 17u;
 const TETHER_START = 6u;
+const SOURCE_HALF_START = 10u;
 const TETHER_END = 14u;
 
 struct Scene {
@@ -16,6 +17,7 @@ struct Scene {
     bubbles: array<vec4f, 26>,
     currents: array<Flow, FLOW_COUNT>,
     grade: vec4f,
+    head_strain: vec4f,
 };
 @group(0) @binding(0) var<uniform> scene: Scene;
 
@@ -31,17 +33,39 @@ fn sq(a: f32) -> f32 { return a * a; }
 fn soft(x: f32, w: f32) -> f32 { return exp2(-sq(x / w)); }
 fn sat(a: f32) -> f32 { return clamp(a, 0.0, 1.0); }
 fn pigment(c: vec3f) -> vec3f { return c * c; }
+
+fn tether_waist(neck: Flow) -> f32 {
+    let pinch = neck.contour.y;
+    // Carry some width through the working pull. Only the final pinch
+    // converges to the original narrow break profile.
+    let hold = .58 * pinch * (1.0 - smoothstep(.70, .90, pinch));
+    return neck.bounds.z * .72 * (1.0 - pinch) * (1.0 + hold);
+}
 // Estimate signed world distance from a warped ellipse. The warp is a
 // curved spine and changing width, not a surface normal or an extrusion.
-fn flow_distance(delta: vec2f, size: vec2f, c: vec4f) -> f32 {
-    let v = delta.y / size.y;
+fn flow_distance(delta: vec2f, size: vec2f, c: vec4f, pull: vec2f) -> f32 {
+    var v = delta.y / size.y;
+    var width_scale = 1.0;
+    if (pull.x != 0.0) {
+        // Inverse warp of the neck-facing half. Position, tangent and
+        // curvature meet the untouched half at the equator. Keep the same
+        // tangent beyond the tip for a continuous distance and glow falloff.
+        let span = 1.0 + pull.x;
+        let depth = max(0.0, v * pull.y) / span;
+        let t = min(1.0, depth);
+        let axial = sq(sq(t)) + 4.0 * max(0.0, depth - 1.0);
+        v -= pull.y * pull.x * axial;
+        // The inverse axial derivative trades width for length locally,
+        // preserving the area of a deformed slice without resizing the nose.
+        width_scale -= 4.0 * pull.x * t * t * t / span;
+    }
     let t = clamp(v, -1.0, 1.0);
     let bend = c.y + .33 * clamp(c.x, -1.0, 1.0) * t;
     let belly = 1.0 - t * t;
     let spine = c.x * t + bend * belly;
     let waist = (t + .24 - .72 * c.z) * 1.48;
     let pinch = max(0.0, 1.0 - waist * waist);
-    let shoulder = 1.0 + c.z * t - c.w * pinch * pinch + .08 * abs(c.y) * t * t;
+    let shoulder = (1.0 + c.z * t - c.w * pinch * pinch + .08 * abs(c.y) * t * t) * width_scale;
     let u = (delta.x / size.x - spine) / shoulder;
     let r = length(vec2f(u, v));
     // Use the continuous cross-section metric for falloff. The exact warp
@@ -54,7 +78,7 @@ fn flow_distance(delta: vec2f, size: vec2f, c: vec4f) -> f32 {
 // A concave neck between two bearings, with short rounded ends buried in
 // the masses. Neither the signed depth nor the halo uses the ellipse metric.
 // Return signed distance and the local half-width used for emission.
-fn tether_profile(delta: vec2f, size: vec2f, c: vec4f, waist_width: f32) -> vec2f {
+fn tether_profile(delta: vec2f, size: vec2f, c: vec4f, waist_width: f32, source_sign: f32) -> vec2f {
     let span = max(.0001, size.y - c.z);
     let t = clamp(delta.y / span, -1.0, 1.0);
     let t2 = t * t;
@@ -63,22 +87,39 @@ fn tether_profile(delta: vec2f, size: vec2f, c: vec4f, waist_width: f32) -> vec2
     let run = select(1.0 - waist, 1.0 + waist, t < waist);
     let u = (t - waist) / run;
     let u2 = sq(u);
-    let shoulder = 1.77 * size.x - waist_width;
-    let width = waist_width + shoulder * u2 * (2.0 - u2);
+    let source_side = u * source_sign > 0.0;
+    // The uploaded bridge can be 70% of the head's radius. Keep its
+    // buried flare below the head's equator instead of giving the bridge
+    // its own, wider silhouette. The waist and its stretch are unchanged.
+    let shoulder = select(1.10, 1.28, source_side) * size.x - waist_width;
+    // The reservoir already has a rounded lip. Do not give the connector
+    // its own shoulder there: flare monotonically into the buried root.
+    let curve = select(u2 * (2.0 - u2), sq(u2) * u2, source_side);
+    let curve_slope = select(4.0 * u * (1.0 - u2), 6.0 * u * sq(u2), source_side);
+    let flare = waist_width + shoulder * curve;
+    // Ease the connector back into the body before its buried bearing.
+    // This also avoids a wide cap competing with the head in the union.
+    let burial_start = select(.75, .77, source_side);
+    let burial_run = 1.0 - burial_start;
+    let bury = sat((abs(u) - burial_start) / burial_run);
+    let visibility = 1.0 - .72 * bury * bury * bury * (10.0 + bury * (6.0 * bury - 15.0));
+    let width = flare * visibility;
     let across = delta.x - spine;
     let excess = max(0.0, abs(delta.y) - span);
     // Both side tangents flatten at the caps. Use a world-space axial
     // distance there, never an extrapolation of the thin sides.
     let cap = min(width, c.z);
     let axial = excess * (width / max(.0001, cap));
-    let side = clamp(across / max(.0001, width), -1.0, 1.0);
-    let slope = (1.5 * c.x * (1.0 - t2)
-        + side * 4.0 * shoulder * u * (1.0 - u2) / run) / span;
+    let side = across * inverseSqrt(max(.00000001, sq(across) + sq(.20 * width)));
+    let width_slope = shoulder * curve_slope * visibility
+        - flare * (.72 * 30.0 / burial_run) * sq(bury * (1.0 - bury)) * sign(u);
+    let slope = (1.5 * c.x * (1.0 - t2) + side * width_slope / run) / span;
     let side_distance = length(vec2f(across, axial)) - width;
     // Correct the normal near the contour only. A short recoiling neck can
     // have a steep shoulder; applying its local slope in open liquid makes
     // far-away pixels look adjacent and falsely joins them to a body.
-    let normal_scale = inverseSqrt(1.0 + sq(clamp(slope, -1.0, 1.0)));
+    let slope2 = sq(slope);
+    let normal_scale = inverseSqrt(1.0 + slope2 / (1.0 + slope2));
     let distance = side_distance * mix(normal_scale, 1.0, smoothstep(.01, .08, side_distance));
     return vec2f(distance, width);
 }
@@ -97,6 +138,76 @@ fn recoil_profile(delta: vec2f, size: vec2f, c: vec4f) -> vec2f {
     return vec2f(distance, width);
 }
 
+fn reservoir_edges(pool: Flow, v: f32) -> vec2f {
+    let c = pool.contour;
+    let belly = 1.0 - v * v;
+    let spine = c.x * v + (c.y + .33 * clamp(c.x, -1.0, 1.0) * v) * belly;
+    let pinch = max(0.0, 1.0 - sq((v + .24 - .72 * c.z) * 1.48));
+    let width = sqrt(belly) * (1.0 + c.z * v - c.w * sq(pinch) + .08 * abs(c.y) * v * v);
+    return pool.bounds.x + pool.bounds.z * (vec2f(spine) + vec2f(-width, width));
+}
+
+fn draw_end(neck: Flow, snapped: bool) -> vec2f {
+    let span = max(.0001, neck.bounds.w - neck.contour.z);
+    if (snapped) {
+        return neck.bounds.xy + sign(neck.contour.y) * vec2f(neck.contour.x, span);
+    }
+    let waist = clamp(neck.contour.w / span, -.83, .83);
+    return neck.bounds.xy + vec2f(neck.contour.x * waist * (1.5 - .5 * sq(waist)), waist * span);
+}
+
+// The source's facing contour continues to the waist as one interval. It
+// never draws the closed pool lip plus a second bulb over that lip.
+fn reservoir_draw(p: vec2f, pool: Flow, tip: vec2f, direction: f32, waist_width: f32, snapped: bool) -> vec2f {
+    let v = direction * (p.y - pool.bounds.y) / pool.bounds.w;
+    let seam = .52;
+    let v_end = direction * (tip.y - pool.bounds.y) / pool.bounds.w;
+    let run = max(.001, v_end - seam);
+    let start = reservoir_edges(pool, direction * seam);
+    let tip_edges = tip.x + vec2f(-waist_width, waist_width);
+    let slope = (reservoir_edges(pool, direction * (seam + .005))
+        - reservoir_edges(pool, direction * (seam - .005))) / .01;
+    // Each edge matches the reservoir tangent. A rational remap lets the
+    // same monotone taper cover a short or long pull without overshooting.
+    let delta = tip_edges - start;
+    let k = clamp(3.0 * abs(delta) / max(vec2f(.001), abs(slope) * run), vec2f(.12), vec2f(10.0));
+    let t = sat((v - seam) / run);
+    let remain = k * (1.0 - t) / (k * (1.0 - t) + t);
+    let edge = tip_edges - delta * remain * remain * remain;
+    let width = .5 * (edge.y - edge.x);
+    let axial = max(0.0, direction * (p.y - tip.y));
+    let gap = length(vec2f(p.x - .5 * (edge.x + edge.y), axial)) - width;
+    let rest = flow_distance(p - pool.bounds.xy, pool.bounds.zw, pool.contour, vec2f(0.0));
+    let retract = select(1.0, smoothstep(1.0, 1.28, v_end), snapped);
+    let d = mix(rest, gap, smoothstep(seam, seam + .12, v) * retract);
+    return vec2f(d, mix(pool.bounds.z, width, retract));
+}
+
+fn source_draw_slot(i: u32, pitch: vec2f) -> u32 {
+    let pool = scene.currents[i];
+    let direction = select(1.0, -1.0, i == 1u);
+    if (pool.bounds.z <= 0.0 || pool.bounds.w <= 0.0) { return FLOW_COUNT; }
+    for (var slot = i; slot < 4u; slot += 2u) {
+        let head = scene.currents[2u + slot];
+        let neck = scene.currents[TETHER_START + slot];
+        let width = tether_waist(neck);
+        let waist_y = draw_end(neck, false).y;
+        if (abs(neck.contour.y) <= 1.0 && head.bounds.z > 0.0
+            && width >= .92 * pitch.x && neck.bounds.w >= .92 * pitch.y
+            && direction * (head.bounds.y - neck.bounds.y) > 0.0
+            && direction * (waist_y - pool.bounds.y) > 1.02 * pool.bounds.w) {
+            return TETHER_START + slot;
+        }
+    }
+    for (var slot = i; slot < 4u; slot += 2u) {
+        let half = scene.currents[SOURCE_HALF_START + slot];
+        if (half.bounds.z > 0.0 && direction * half.contour.y > 1.0) {
+            return SOURCE_HALF_START + slot;
+        }
+    }
+    return FLOW_COUNT;
+}
+
 struct Wax {
     distance: f32,
     radiance: vec3f,
@@ -112,6 +223,7 @@ fn liquid_wax(p: vec2f, pitch: vec2f, scatter: bool) -> Wax {
     if (scatter) {
         radiance = pigment(scene.colors[0].rgb) * (.135 * soft(bed, .105) + .059 * soft(bed, .245));
     }
+    let sources = vec2u(source_draw_slot(0u, pitch), source_draw_slot(1u, pitch));
     for (var i = 0u; i < FLOW_COUNT; i++) {
         let body = scene.currents[i];
         let size = body.bounds.zw;
@@ -121,31 +233,54 @@ fn liquid_wax(p: vec2f, pitch: vec2f, scatter: bool) -> Wax {
         let contour = body.contour;
         let tether = i >= TETHER_START && i < TETHER_END;
         let recoil = tether && abs(contour.y) > 1.0;
+        let source_index = i % 2u;
+        let source_sign = select(1.0, -1.0, source_index == 1u);
+        let owned = sources[source_index];
+        let from_pool = i < 2u && owned < FLOW_COUNT;
+        let source_recoil = owned >= SOURCE_HALF_START && owned < TETHER_END;
+        var tip = vec2f(0.0);
+        if (from_pool || owned == i) {
+            if (source_recoil && !from_pool) { continue; }
+            tip = draw_end(scene.currents[owned], source_recoil);
+            if (!source_recoil && ((source_sign * (p.y - tip.y) <= 0.0) != from_pool)) { continue; }
+        }
+        var pull = vec2f(0.0);
+        if (i >= 2u && i < TETHER_START) {
+            pull = vec2f(scene.head_strain[i - 2u], select(-1.0, 1.0, i % 2u == 1u));
+        }
         let lean = select(abs(contour.x) * size.x, abs(contour.x), tether);
-        let limits = vec2f(2.12 * size.x + lean, size.y);
-        let outside = max(abs(delta.x) - limits.x, abs(delta.y) - limits.y);
+        let limits = vec2f(2.12 * size.x + lean, size.y * (1.0 + max(0.0, pull.x)));
+        let y_bound = select(abs(delta.y) - limits.y, max(-source_sign * delta.y - limits.y, source_sign * (p.y - tip.y)), from_pool);
+        let outside = max(abs(delta.x) - limits.x, y_bound);
         if (outside > select(.12, .75, scatter)) { continue; }
         // Fade the pinched waist out of the field, including contact, before
         // its cross-section disappears into a single sampled column.
-        let waist_width = size.x * select(1.0, .72 * (1.0 - contour.y), tether && !recoil);
+        let waist_width = select(size.x, tether_waist(body), tether && !recoil);
         let footprint = min(waist_width / pitch.x, size.y / pitch.y);
         let coverage = smoothstep(.12, .92, footprint);
         if (coverage <= 0.0) { continue; }
         var d: f32;
         var emission = 1.0;
-        if (tether) {
+        if (from_pool) {
+            let width = select(tether_waist(scene.currents[owned]), 0.0, source_recoil);
+            let profile = reservoir_draw(p, body, tip, source_sign, width, source_recoil);
+            d = profile.x;
+            emission = smoothstep(.004, .065, profile.y);
+        } else if (tether) {
             var profile: vec2f;
             if (recoil) {
                 profile = recoil_profile(delta, size, contour);
             } else {
-                profile = tether_profile(delta, size, contour, waist_width);
+                let head = scene.currents[2u + (i - TETHER_START) % 4u].bounds;
+                let source_sign = select(0.0, sign(body.bounds.y - head.y), head.z > 0.0);
+                profile = tether_profile(delta, size, contour, waist_width, source_sign);
             }
             d = profile.x;
             // A long filament is not a large emitter. Scale both halo widths
             // and brightness with its local cross-section, not its length.
             emission = smoothstep(.004, .065, profile.y);
         } else {
-            d = flow_distance(delta, size, contour);
+            d = flow_distance(delta, size, contour, pull);
         }
         if (coverage < 1.0) {
             d = mix(max(d, -min(size.x, size.y)), d, coverage) + (1.0 - coverage) * .19;
@@ -155,13 +290,17 @@ fn liquid_wax(p: vec2f, pitch: vec2f, scatter: bool) -> Wax {
         if (scatter && d < .68) {
             let gap = max(0.0, d);
             let taper = (1.0 - smoothstep(.45, .68, gap)) * (1.0 - smoothstep(.55, .75, outside));
-            let dye = pigment(palette(body.bounds.y / scene.optics.z));
+            var glow_y = body.bounds.y;
+            if (from_pool && !source_recoil || owned == i) {
+                glow_y = mix(tip.y, glow_y, smoothstep(0.0, .8, abs(tip.y - p.y)));
+            }
+            let dye = pigment(palette(glow_y / scene.optics.z));
             let glow_color = mix(dye, vec3f(.99, .39, .235), .10);
             // A close halo hugs the actual silhouette. A wider, softer lobe
             // falls into the surrounding liquid; emitters add in open space.
-            let spread = select(1.0, mix(.30, 1.0, emission), tether);
+            let spread = select(1.0, mix(.30, 1.0, emission), tether || from_pool);
             let energy = .252 * soft(gap, .138 * spread) + .071 * soft(gap, .315 * spread);
-            let strength = select(smoothstep(.015, .14, sqrt(size.x * size.y)), emission, tether);
+            let strength = select(smoothstep(.015, .14, sqrt(size.x * size.y)), emission, tether || from_pool);
             radiance += glow_color * energy * taper * coverage * strength;
         }
     }
@@ -169,7 +308,9 @@ fn liquid_wax(p: vec2f, pitch: vec2f, scatter: bool) -> Wax {
     // The whole connected surface uses the same pigment, never an overlaid face.
     let join = .155;
     let blend = sat(1.0 - (second - closest) / join);
-    return Wax(closest - .25 * join * blend * blend, radiance);
+    // Keep the contact strength at equal distances, but fade its curvature
+    // to zero as it meets the unblended body contour.
+    return Wax(closest - .25 * join * blend * blend * blend * (2.0 - blend), radiance);
 }
 
 // Quadratic B-spline footprint. Across pixel centers the weights sum to one

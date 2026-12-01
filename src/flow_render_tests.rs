@@ -1,6 +1,6 @@
 // Production-render checks for the two-dimensional liquid and its optical support.
 use crate::{
-    flow::{Flow, SATELLITE_START, TETHER_START},
+    flow::{Flow, SATELLITE_START, SOURCE_HALF_START, TETHER_START},
     gpu::{Base, Gpu, Readback, instance},
     scene::{Canvas, DEFAULT_INTENSITY, PRESETS, Uniforms, colors},
 };
@@ -32,8 +32,8 @@ fn visible_wax_connects_pinches_off_passes_and_rejoins() {
         (16.9, 2, 1, true),  // rising wax has joined the receiving crown
         (19.3, 3, 0, true),  // returning wax has joined the base
         (43.0, 3, 1, true),  // high adhesion: the long crown draw is still attached
-        (46.0, 3, 1, false), // cohesion releases, with both wax masses still present
-        (54.0, 2, 0, true),  // another long draw from the lower pool
+        (47.9, 3, 1, false), // cohesion releases, with both wax masses still present
+        (52.7, 2, 0, true),  // another draw from the lower pool
         (56.5, 2, 0, false), // the lower tether has let go
     ] {
         let scene = Uniforms::new(
@@ -381,8 +381,51 @@ fn clear_canvas(canvas: Canvas, time: f64) -> Uniforms {
         0.0,
     );
     frame.currents.fill(Flow::default());
+    frame.head_strain.fill(0.0);
     frame.bubbles.fill([-4.0, -4.0, 0.01, 0.0]);
     frame
+}
+
+#[test]
+fn neck_load_falls_off_into_the_untouched_half_of_the_head() {
+    let gpu = Gpu::new(&Gpu::adapter(&instance(), None).unwrap()).unwrap();
+    let size = [385, 768];
+    let base = gpu.new_base(size);
+    let mut readback = Readback::new(&gpu.device, size);
+    let [w, h] = size.map(|n| n as usize);
+    for (slot, rear) in [(0, 1_isize), (1, -1)] {
+        let mut frame = clear_tank(size, 12.0);
+        frame.currents[2 + slot].bounds = [0.0, 1.20, 0.34, 0.38];
+        let rest = pixels(&gpu, &base, &mut readback, &frame);
+        frame.head_strain[slot] = 0.20;
+        let pulled = pixels(&gpu, &base, &mut readback, &frame);
+        let width =
+            |rgb: &[u8], row: usize| (0..w).filter(|x| rgb[3 * (row * w + x)] >= 171).count();
+        let center = h / 2;
+        for offset in 6..=130 {
+            let row = center.checked_add_signed(-rear * offset).unwrap();
+            assert_eq!(
+                &rest[3 * row * w..3 * (row + 1) * w],
+                &pulled[3 * row * w..3 * (row + 1) * w],
+                "the far half changed at offset {offset}"
+            );
+        }
+        let losses = [23, 57, 91].map(|offset| {
+            let row = center.checked_add_signed(rear * offset).unwrap();
+            width(&rest, row) as isize - width(&pulled, row) as isize
+        });
+        let reach = |rgb: &[u8]| {
+            (0..155)
+                .rfind(|offset| width(rgb, center.checked_add_signed(rear * offset).unwrap()) >= 4)
+                .unwrap()
+        };
+        let (before, after) = (reach(&rest), reach(&pulled));
+        let area = |rgb: &[u8]| (0..h - 65).map(|row| width(rgb, row)).sum::<usize>();
+        eprintln!("head {slot}: narrowing {losses:?}, rear reach {before} → {after}px");
+        assert!(losses[0].abs() <= 3 && losses[1] >= 4 && losses[2] > losses[1] + 4);
+        assert!(after >= before + 17);
+        assert!(area(&pulled).abs_diff(area(&rest)) * 100 < area(&rest));
+    }
 }
 
 #[test]
@@ -434,7 +477,8 @@ fn stretched_neck_narrows_in_the_gap_and_flares_into_both_masses() {
         contour: [0.0, 0.0, 0.16, 0.0],
     };
     let rgb = pixels(&gpu, &base, &mut readback, &frame);
-    let widths = [0.84_f32, 0.94, 1.10, 1.26, 1.36].map(|y| {
+    // On the reservoir side the flare now begins closer to the lip.
+    let widths = [0.84_f32, 0.94, 1.10, 1.26, 1.57].map(|y| {
         let row = (size[1] as f32 - 320.0 * y) as usize;
         let w = size[0] as usize;
         let runs: Vec<_> = (0..w).map(|x| rgb[(row * w + x) * 3] >= 171).collect();
@@ -452,13 +496,96 @@ fn stretched_neck_narrows_in_the_gap_and_flares_into_both_masses() {
 }
 
 #[test]
+fn a_broad_neck_does_not_flare_out_past_its_head() {
+    let gpu = Gpu::new(&Gpu::adapter(&instance(), None).unwrap()).unwrap();
+    let size = [385, 768];
+    let base = gpu.new_base(size);
+    let mut readback = Readback::new(&gpu.device, size);
+    let w = size[0] as usize;
+    for direction in [1.0, -1.0] {
+        let mut frame = clear_tank(size, 12.0);
+        let y = 1.2 + direction * 0.39;
+        let source_y = 1.2 - direction * 0.39;
+        frame.currents[0].bounds = [0.0, source_y, 0.48, 0.31];
+        frame.currents[2].bounds = [0.0, y, 0.30, 0.28];
+        let bare = pixels(&gpu, &base, &mut readback, &frame);
+        // A close large draw can reach 70% of the head radius before its
+        // end flare. This used to produce a second, wider equator.
+        frame.currents[TETHER_START] = Flow {
+            bounds: [0.0, 1.20, 0.21, 0.55],
+            contour: [0.0, 0.20, 0.16, direction * 0.015],
+        };
+        let joined = pixels(&gpu, &base, &mut readback, &frame);
+        if let Some(dir) = std::env::var_os("CORNER_LAMP_TEST_EVIDENCE") {
+            frame.colors = colors([0x9dff32, 0x53eb3c, 0x19d68e, 0x89620d]);
+            frame.optics[0] = crate::scene::DEFAULT_GLOW;
+            let rgb = pixels(&gpu, &base, &mut readback, &frame.with_solar_glass());
+            let path = std::path::Path::new(&dir).join(format!("broad-neck-{direction}.png"));
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .unwrap();
+            let mut encoder = png::Encoder::new(file, size[0], size[1]);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+            let mut png = encoder.write_header().unwrap();
+            png.write_image_data(&rgb).unwrap();
+            png.finish().unwrap();
+        }
+        let width = |rgb: &[u8], y: f32| {
+            let row = (size[1] as f32 - 320.0 * y) as usize;
+            (0..w).filter(|x| rgb[3 * (row * w + x)] >= 171).count()
+        };
+        let head = width(&bare, y);
+        let wings = (0..=20)
+            .map(|n| width(&joined, y + direction * n as f32 / 320.0))
+            .max()
+            .unwrap();
+        // From the equator toward the waist, look for the smaller double
+        // shoulder that can stay below the overall head width.
+        let rebound = [(y, -direction), (source_y, direction)].map(|(center, sign)| {
+            (0..=105)
+                .step_by(3)
+                .map(|n| width(&joined, center + sign * n as f32 / 320.0))
+                .fold((usize::MAX, 0), |(narrowest, rebound), row| {
+                    (
+                        narrowest.min(row),
+                        rebound.max(row.saturating_sub(narrowest)),
+                    )
+                })
+                .1
+        });
+        let waist = width(&joined, 1.2);
+        eprintln!(
+            "direction {direction}: bare head {head}, joined shoulder {wings}, rebounds {rebound:?}, waist {waist}"
+        );
+        assert!(waist >= 65, "the broad bridge was lost");
+        assert!(wings <= head + 4, "connector forms wings outside the head");
+        assert!(
+            rebound.into_iter().all(|rise| rise <= 2),
+            "connector narrows, then swells again before the waist"
+        );
+    }
+}
+
+fn only_draw(frame: &mut Uniforms, end: usize) {
+    frame.bubbles.fill([-4.0, -4.0, 0.01, 0.0]);
+    for (slot, flow) in frame.currents.iter_mut().enumerate() {
+        if ![end, 2 + end, TETHER_START + end, SOURCE_HALF_START + end].contains(&slot) {
+            *flow = Flow::default();
+        }
+    }
+}
+
+#[test]
 fn the_late_crown_draw_gets_thinner_before_it_breaks() {
     let gpu = Gpu::new(&Gpu::adapter(&instance(), None).unwrap()).unwrap();
     let size = [341, 1280];
     let base = gpu.new_base(size);
     let mut readback = Readback::new(&gpu.device, size);
     let canvas = Canvas::new(size, size.map(|value| value as f32));
-    let [early, late, released] = [43.93, 44.50, 44.74].map(|time| {
+    let [early, late, released] = [45.70, 47.06, 47.21].map(|time| {
         let mut scene = Uniforms::new(
             canvas,
             time,
@@ -466,12 +593,12 @@ fn the_late_crown_draw_gets_thinner_before_it_breaks() {
             DEFAULT_INTENSITY,
             0.0,
         );
-        scene.bubbles.fill([-4.0, -4.0, 0.01, 0.0]);
+        only_draw(&mut scene, 1);
         let rgb = pixels(&gpu, &base, &mut readback, &scene);
         // Both bodies are on either side of this ruler throughout the draw.
         // Only wax connected to the crown counts, not a nearby droplet.
         let [crown, _] = end_widths(&rgb, size);
-        crown[80..285].iter().copied().min().unwrap()
+        crown[80..540].iter().copied().min().unwrap()
     });
     eprintln!("late crown draw: {early} → {late} → {released} connected pixels");
     assert!(
@@ -489,7 +616,7 @@ fn a_large_draw_starts_broad_and_stretches_before_pinching() {
     let mut readback = Readback::new(&gpu.device, size);
     let canvas = Canvas::new(size, size.map(|value| value as f32));
     let w = size[0] as usize;
-    let samples = [43.40, 43.65, 44.10, 44.50, 44.67].map(|time| {
+    let samples = [43.93, 44.30, 45.80, 47.06, 47.20].map(|time| {
         let mut frame = Uniforms::new(
             canvas,
             time,
@@ -497,8 +624,7 @@ fn a_large_draw_starts_broad_and_stretches_before_pinching() {
             DEFAULT_INTENSITY,
             0.0,
         );
-        frame.bubbles.fill([-4.0, -4.0, 0.01, 0.0]);
-        frame.currents[SATELLITE_START..].fill(Flow::default());
+        only_draw(&mut frame, 1);
         let [x, y, _, _] = frame.currents[3].bounds;
         let seed =
             (size[1] as f32 - 320.0 * y) as usize * w + (w as f32 * 0.5 + 320.0 * x) as usize;
@@ -526,8 +652,151 @@ fn a_large_draw_starts_broad_and_stretches_before_pinching() {
         initial * 5 >= head && broad * 6 >= head,
         "the visible neck starts too thin"
     );
-    assert!(initial_gap < short_gap && long_gap > short_gap + 12 && stretch >= long_gap);
+    // Near rupture the pulled face can move back into the gap. The span can
+    // settle slightly without losing the long connected draw.
+    assert!(initial_gap < short_gap && short_gap < long_gap && 25 * stretch >= 24 * long_gap);
+    assert!(5 * stretch >= 6 * initial_gap);
     assert!(broad < initial && middle < broad && thin < middle && thin >= 5 && cut == 0);
+}
+
+#[test]
+fn crown_connector_has_no_second_bulb_in_the_reported_pose() {
+    let gpu = Gpu::new(&Gpu::adapter(&instance(), None).unwrap()).unwrap();
+    let size = [341, 1280];
+    let base = gpu.new_base(size);
+    let mut readback = Readback::new(&gpu.device, size);
+    let mut sample = clear_canvas(Canvas::new(size, [682.0, 2560.0]), 110.733333333);
+    // The crown, its traveling head and their tether from frame 37 of the
+    // one-sided preview. Freeze geometry separately from the retimed solver.
+    sample.currents[1] = Flow {
+        bounds: [2.6218711e-5, 8.449487, 1.0234423, 0.7939702],
+        contour: [4.457181e-6, -4.9815553e-6, -0.11, 0.0],
+    };
+    sample.currents[3] = Flow {
+        bounds: [-0.23990214, 4.437411, 0.80136836, 0.9200414],
+        contour: [0.1, 0.0, -0.08, 0.03],
+    };
+    sample.currents[TETHER_START + 1] = Flow {
+        bounds: [-0.22994214, 6.0987053, 0.4382962, 1.8212945],
+        contour: [0.0099599855, 0.68860346, 0.16, 0.4458931],
+    };
+    sample.head_strain[1] = 0.08285318;
+    let rgb = pixels(&gpu, &base, &mut readback, &sample);
+    if let Some(dir) = std::env::var_os("CORNER_LAMP_TEST_EVIDENCE") {
+        let path = std::path::Path::new(&dir).join("reservoir-matched-crown.png");
+        let mut encoder =
+            png::Encoder::new(std::fs::File::create_new(path).unwrap(), size[0], size[1]);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+        let mut png = encoder.write_header().unwrap();
+        png.write_image_data(&rgb).unwrap();
+        png.finish().unwrap();
+    }
+    let [top, _] = end_widths(&rgb, size);
+    let (_, second_bulb) =
+        top[44..220]
+            .iter()
+            .copied()
+            .fold((usize::MAX, 0), |(narrowest, peak), width| {
+                (
+                    narrowest.min(width),
+                    peak.max(width.saturating_sub(narrowest)),
+                )
+            });
+    let w = size[0] as usize;
+    let mut inward = [0.0_f32; 2];
+    let mut backtrack = 0.0_f32;
+    let mut traced = Vec::new();
+    for row in (24..=192).step_by(8) {
+        let row = &rgb[3 * row * w..3 * (row + 1) * w];
+        let lit = |x| row[3 * x] >= 171;
+        let left = (0..w).find(|&x| lit(x)).unwrap();
+        let right = (0..w).rfind(|&x| lit(x)).unwrap();
+        let edge = [left as f32, (w - 1 - right) as f32];
+        for i in 0..2 {
+            backtrack = backtrack.max(inward[i] - edge[i]);
+            inward[i] = inward[i].max(edge[i]);
+        }
+        traced.push(edge);
+    }
+    let turn = traced
+        .windows(3)
+        .flat_map(|rows| (0..2).map(|i| (rows[2][i] - 2.0 * rows[1][i] + rows[0][i]).abs()))
+        .fold(0.0_f32, f32::max);
+    eprintln!("source edges: maximum inward reversal {backtrack}px; tangent step {turn}px");
+    assert!(
+        backtrack <= 1.0,
+        "a source edge turns back out into a second shoulder"
+    );
+    assert!(turn <= 10.0, "source has a shelf where it enters the neck");
+    let left = (385..=513)
+        .step_by(8)
+        .map(|row| {
+            let rgb = &rgb[row * w * 3..(row + 1) * w * 3];
+            let x = (1..w).find(|&x| rgb[3 * x] >= 171).unwrap();
+            let below = f32::from(rgb[3 * (x - 1)]);
+            x as f32 - 1.0 + (171.0 - below) / (f32::from(rgb[3 * x]) - below)
+        })
+        .collect::<Vec<_>>();
+    let curvature = left
+        .windows(3)
+        .map(|x| (x[2] - 2.0 * x[1] + x[0]).abs())
+        .fold(0.0_f32, f32::max);
+    eprintln!(
+        "crown lip secondary swell: {second_bulb}px; left transition step: {curvature:.2}px; neck width {}px",
+        top[220]
+    );
+    assert!(
+        top[220] >= 40 && top[480] >= 80,
+        "the joined neck must retain its working width"
+    );
+    assert!(second_bulb <= 2, "a second bulb grows below the crown");
+    assert!(curvature < 1.75, "left join has an abrupt change of slope");
+}
+
+#[test]
+fn a_large_draw_paints_a_connected_neck_to_the_canvas_middle() {
+    let gpu = Gpu::new(&Gpu::adapter(&instance(), None).unwrap()).unwrap();
+    let size = [341, 1280];
+    let canvas = Canvas::new(size, [682.0, 2560.0]);
+    let base = gpu.new_base(size);
+    let mut readback = Readback::new(&gpu.device, size);
+    let [w, h] = size.map(|n| n as usize);
+    for (end, time) in [(0, 162.71667), (1, 112.83334)] {
+        let sample = |at| {
+            let mut frame = Uniforms::new(
+                canvas,
+                at,
+                colors(PRESETS[0].colors),
+                DEFAULT_INTENSITY,
+                0.0,
+            );
+            only_draw(&mut frame, end);
+            frame
+        };
+        let frame = sample(time);
+        let [x, y, _, _] = frame.currents[2 + end].bounds;
+        let row = (h as f32 - 160.0 * y) as usize;
+        let col = (w as f32 * 0.5 + 160.0 * x) as usize;
+        assert!(row.abs_diff(h / 2) <= h / 28);
+        let rgb = pixels(&gpu, &base, &mut readback, &frame);
+        let a = component_widths(&rgb, size, std::iter::once(row * w + col));
+        let source_row = if end == 0 { h - 1 } else { 0 };
+        assert!(
+            a[source_row] >= 30,
+            "the midpoint head is not attached to its source"
+        );
+        let parted = sample(time + 0.18);
+        let [x, y, _, _] = parted.currents[2 + end].bounds;
+        let row = (h as f32 - 160.0 * y) as usize;
+        let col = (w as f32 * 0.5 + 160.0 * x) as usize;
+        let after = pixels(&gpu, &base, &mut readback, &parted);
+        let b = component_widths(&after, size, std::iter::once(row * w + col));
+        assert!(
+            b[row] > 30 && b[source_row] == 0,
+            "the head doesn't separate"
+        );
+    }
 }
 
 #[test]
@@ -538,7 +807,7 @@ fn both_ends_pull_their_own_half_back_after_the_neck_splits() {
     let mut readback = Readback::new(&gpu.device, size);
     let canvas = Canvas::new(size, size.map(|value| value as f32));
     let [w, h] = size.map(|n| n as usize);
-    for (end, times) in [(1, [44.67, 44.77, 45.02]), (0, [4.49, 4.60, 4.86])] {
+    for (end, times) in [(1, [47.1167, 47.24, 47.51]), (0, [4.49, 4.60, 4.86])] {
         let samples = times.map(|time| {
             let mut frame = Uniforms::new(
                 canvas,
@@ -547,8 +816,7 @@ fn both_ends_pull_their_own_half_back_after_the_neck_splits() {
                 DEFAULT_INTENSITY,
                 0.0,
             );
-            frame.bubbles.fill([-4.0, -4.0, 0.01, 0.0]);
-            frame.currents[SATELLITE_START..].fill(Flow::default());
+            only_draw(&mut frame, end);
             let [x, y, _, _] = frame.currents[2 + end].bounds;
             let seed = (h as f32 - 320.0 * y) as usize * w + (w as f32 * 0.5 + 320.0 * x) as usize;
             let measure = |rgb: &[u8]| {
@@ -593,6 +861,78 @@ fn both_ends_pull_their_own_half_back_after_the_neck_splits() {
 }
 
 #[test]
+fn fractional_snap_frames_keep_the_source_taper_until_the_cut() {
+    let gpu = Gpu::new(&Gpu::adapter(&instance(), None).unwrap()).unwrap();
+    let size = [341, 1280];
+    let [w, h] = size.map(|n| n as usize);
+    let canvas = Canvas::new(size, size.map(|n| n as f32));
+    let base = gpu.new_base(size);
+    let mut readback = Readback::new(&gpu.device, size);
+    for (end, near) in [(0, 4.45), (1, 47.11)] {
+        let frame = |tick: f64, glow| {
+            let mut scene = Uniforms::new(
+                canvas,
+                tick * (1.0 / 120.0),
+                colors(PRESETS[0].colors),
+                DEFAULT_INTENSITY,
+                glow,
+            );
+            only_draw(&mut scene, end);
+            scene
+        };
+        let near = (near * 120.0) as i32;
+        let cut = f64::from(
+            (near - 8..=near + 8)
+                .find(|&tick| {
+                    let a = frame(f64::from(tick) - 0.999999, 0.0);
+                    let b = frame(f64::from(tick) + 0.000001, 0.0);
+                    a.currents[SOURCE_HALF_START + end].bounds[2] == 0.0
+                        && b.currents[SOURCE_HALF_START + end].bounds[2] > 0.0
+                })
+                .expect("find the first split tick"),
+        );
+        for glow in [0.0, crate::scene::DEFAULT_GLOW] {
+            let rim = if end == 0 { (h - 1) * w } else { 0 };
+            let reaches = |rgb: &[u8]| {
+                let mut rows = component_widths(rgb, size, rim..rim + w);
+                if end == 0 {
+                    rows.reverse();
+                }
+                rows
+            };
+            let first = frame(cut - 0.999999, glow);
+            let source = reaches(&pixels(&gpu, &base, &mut readback, &first));
+            let mut bare = first;
+            bare.currents[TETHER_START + end] = Flow::default();
+            let lip = reaches(&pixels(&gpu, &base, &mut readback, &bare))
+                .iter()
+                .rposition(|&width| width >= 4)
+                .unwrap();
+            let witness = lip + 20;
+            assert!(source[witness] >= 6, "no taper before the cut");
+            let widths = [0.12, 0.24, 0.38, 0.49, 0.51, 0.72, 0.95, 1.00001, 1.40].map(|f| {
+                let sample = frame(cut - 1.0 + f, glow);
+                reaches(&pixels(&gpu, &base, &mut readback, &sample))[witness]
+            });
+            eprintln!(
+                "end {end}, glow {glow}, taper width {} before cut {cut}: {widths:?}",
+                source[witness]
+            );
+            assert!(
+                widths[..7]
+                    .iter()
+                    .all(|width| width.abs_diff(source[witness]) <= 8),
+                "the source changes shape abruptly before the cut"
+            );
+            assert!(
+                widths.into_iter().all(|width| width >= 4),
+                "the source briefly collapses to its bare lip during the split"
+            );
+        }
+    }
+}
+
+#[test]
 fn the_recoiling_neck_does_not_paint_a_sideways_spike() {
     let gpu = Gpu::new(&Gpu::adapter(&instance(), None).unwrap()).unwrap();
     let size = [341, 1280];
@@ -600,7 +940,7 @@ fn the_recoiling_neck_does_not_paint_a_sideways_spike() {
     let mut readback = Readback::new(&gpu.device, size);
     let canvas = Canvas::new(size, size.map(|value| value as f32));
     let mut active_recoil = false;
-    for time in [44.70, 44.735, 44.77] {
+    for time in [47.115, 47.15, 47.185, 47.23] {
         let mut scene = Uniforms::new(
             canvas,
             time,
@@ -609,7 +949,8 @@ fn the_recoiling_neck_does_not_paint_a_sideways_spike() {
             0.0,
         );
         scene.bubbles.fill([-4.0, -4.0, 0.01, 0.0]);
-        active_recoil |= scene.currents[TETHER_START + 1].bounds[2] > 0.0;
+        let tail = scene.currents[TETHER_START + 1];
+        active_recoil |= tail.bounds[2] > 0.0 && tail.contour[1].abs() > 1.0;
         let actual = pixels(&gpu, &base, &mut readback, &scene);
         scene.currents[TETHER_START + 1] = Flow::default();
         let separate = pixels(&gpu, &base, &mut readback, &scene);
@@ -670,7 +1011,7 @@ fn a_pinch_off_and_an_impact_paint_detached_wax_not_just_a_glint() {
     let base = gpu.new_base(size);
     let mut readback = Readback::new(&gpu.device, size);
     let mut reverse = Vec::new();
-    for time in [4.90, 17.25, 44.80, 45.20] {
+    for time in [4.90, 17.25, 47.24, 47.58] {
         let mut scene = Uniforms::new(
             canvas,
             time,

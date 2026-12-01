@@ -128,6 +128,7 @@ pub struct Uniforms {
     pub bubbles: [[f32; 4]; 26], // world x, y, radius, signed horizontal shear
     pub currents: [Flow; flow::COUNT],
     grade: [f32; 4], // saturation, separate solar glass; reserved lanes
+    pub head_strain: [f32; flow::PARCELS], // axial extension of each neck-facing half
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -194,13 +195,15 @@ impl Uniforms {
     ) -> Self {
         let [width, height] = canvas.logical.map(|n| n / NOMINAL_TANK[0]);
         let [w, h] = canvas.raster.map(|n| n as f32);
+        let wax = timeline.sample(time, width.into(), height.into());
         Self {
             viewport: [w, h, time as f32, intensity],
             optics: [glow, width, height, Y_UNITS],
             colors,
             bubbles: air_bubbles(time, width.into(), height.into()),
-            currents: timeline.sample(time, width.into(), height.into()),
+            currents: wax.flows,
             grade: [DEFAULT_SATURATION, 0.0, 0.0, 0.0],
+            head_strain: wax.head_strain,
         }
     }
 }
@@ -310,7 +313,8 @@ mod tests {
         assert_eq!(offset_of!(Uniforms, currents), 512);
         assert_eq!(size_of::<Flow>(), 32);
         assert_eq!(offset_of!(Uniforms, grade), 1056);
-        assert_eq!(size_of::<Uniforms>(), 1072);
+        assert_eq!(offset_of!(Uniforms, head_strain), 1072);
+        assert_eq!(size_of::<Uniforms>(), 1088);
     }
 
     #[test]

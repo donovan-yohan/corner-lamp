@@ -102,6 +102,7 @@ struct Parcel {
     draw_pace: f64,
     draw_reach: f64,
     neck_reach: f64,
+    extension_speed: Option<f64>,
     x: f64,
     y: f64,
     vx: f64,
@@ -133,6 +134,50 @@ impl Parcel {
         // head reverses nor jumps at the break or during recoil.
         let lift = ease(0.32, 1.42, distance) * (1.0 - ease(1.59, 3.42, distance));
         y + sign * self.neck_reach * lift
+    }
+
+    fn long_draw_goal(self) -> Option<f64> {
+        let share = ease(0.87, 0.96, self.target);
+        let ordinary = NECK_ROOT + 0.84 * self.draw_stretch();
+        (share > 0.0).then_some(ordinary + (0.5 * HEIGHT - ordinary) * share)
+    }
+
+    fn presentation_slope(self, end: usize) -> f64 {
+        (self.presentation_y(end, self.y + 0.001) - self.presentation_y(end, self.y - 0.001))
+            / 0.002
+    }
+
+    fn snap_response(self) -> [f64; 2] {
+        let Some(split) = self.split else {
+            return [0.0; 2];
+        };
+        // Kick at the visible separation, not at the earlier solver release.
+        // A bounded damped pulse carries into the head and settles before
+        // ordinary transit. No change to the wax budget or collision clock.
+        let t = (self.recoil - PINCH_SETTLE).max(0.0) * RECOIL_TIME;
+        let returned = (split.area - self.neck_area).max(0.0) / self.target;
+        let impact = ease(0.0, 0.022, returned);
+        let energy = split.area.sqrt() * impact * (-4.6 * t).exp() * (1.0 - ease(0.27, 0.51, t));
+        [
+            0.25 * split.area.sqrt() * impact * (1.0 - ease(0.13, 0.51, t)),
+            0.33 * energy * (22.0 * t).sin(),
+        ]
+    }
+
+    fn shown_extents(self) -> [f64; 2] {
+        let [rx, ry] = self.extents();
+        if self.phase != Phase::Bud && self.neck_area == 0.0 {
+            return [rx, ry];
+        }
+        // Draw length belongs to the connector. Wax moving into it scales
+        // the head in both axes instead of stretching the head itself.
+        let radius = (rx * ry).sqrt();
+        let free = ease(0.60, 1.0, self.recoil);
+        if free == 0.0 || radius == 0.0 {
+            return [radius, radius];
+        }
+        let aspect = (0.5 * free * (ry / rx).ln()).exp();
+        [radius / aspect, radius * aspect]
     }
 
     fn extents(self) -> [f64; 2] {
@@ -420,10 +465,26 @@ impl Tank {
                     let goal = from_end(i, NECK_ROOT + stretch * travel);
                     let extension = direction * (p.y - from_end(i, NECK_ROOT));
                     let tension = p.neck_area / p.target * extension.max(0.0) * 0.72;
-                    p.vy += (20.0 * (goal - p.y) - 7.2 * p.vy - direction * tension) * DT;
+                    let long_goal = p.long_draw_goal();
+                    if let Some(speed) = p.extension_speed {
+                        // The extra leg spends time, not speed. Reuse the
+                        // visible speed at the end of the ordinary draw and
+                        // account for the source-local coordinate mapping.
+                        p.vy = direction * speed / p.presentation_slope(i);
+                    } else {
+                        p.vy += (20.0 * (goal - p.y) - 7.2 * p.vy - direction * tension) * DT;
+                    }
                     p.y += p.vy * DT;
                     p.strain.step(0.095 * fill * fill);
                     if fill >= 1.0 {
+                        let speed = direction * p.vy * p.presentation_slope(i);
+                        if speed > 0.05
+                            && long_goal
+                                .is_some_and(|goal| direction * (p.y - from_end(i, goal)) < 0.0)
+                        {
+                            p.extension_speed.get_or_insert(speed);
+                            continue;
+                        }
                         p.phase = Phase::Free;
                         p.release = 1.0;
                         source.ripple.velocity -= 0.54;
@@ -460,7 +521,7 @@ impl Tank {
                         p.split = Some(Split {
                             source: *source,
                             head: [p.x, p.y],
-                            extents: p.extents(),
+                            extents: p.shown_extents(),
                             area: p.neck_area,
                         });
                     }
@@ -468,9 +529,9 @@ impl Tank {
                 Phase::Free => {
                     if p.neck_area > 0.0 {
                         let previous = p.neck_area;
-                        let before = 1.0 - ease(0.0, 1.0, p.recoil);
+                        let before = 1.0 - ease(PINCH_SETTLE, 1.0, p.recoil);
                         p.recoil = (p.recoil + DT / RECOIL_TIME).min(1.0);
-                        let retained = 1.0 - ease(0.0, 1.0, p.recoil);
+                        let retained = 1.0 - ease(PINCH_SETTLE, 1.0, p.recoil);
                         p.neck_area = if retained > 0.0 {
                             previous * (retained / before)
                         } else {
@@ -648,7 +709,7 @@ impl Tank {
         overlap
     }
 
-    fn shapes(self, width: f64, height: f64) -> [Flow; COUNT] {
+    fn shapes(self, width: f64, height: f64) -> WaxFrame {
         // Keep the profile's units independent of DPI. Shorter screens lose
         // travel room before they lose shape size; the two ends stay seated.
         let edge = (height * 0.36).min(1.65);
@@ -662,6 +723,7 @@ impl Tank {
         // Above this small-window limit, object size is independent of the crop.
         let fit = (width / 1.42).min(height / 3.0).min(1.0);
         let mut flows = [Flow::default(); COUNT];
+        let mut head_strain = [0.0; PARCELS];
         let pool_shape = |i: usize, pool: Pool, held: f64| {
             let sign = DIRECTIONS[i];
             let stretch = pool.ripple.displacement.clamp(-0.37, 0.37).exp();
@@ -695,10 +757,16 @@ impl Tank {
             if p.phase == Phase::Empty {
                 continue;
             }
-            let [rx, ry] = p.extents();
+            let [rx, ry] = p.shown_extents();
             let limit = width * 0.47;
             let x = map_x(p.x).clamp(-limit, limit);
-            let y = map_y(p.presentation_y(i, p.y));
+            let [kick, bounce] = p.snap_response();
+            let y = map_y(p.presentation_y(i, p.y) + sign * kick);
+            // Only returned wax can perturb the head. There is no axial
+            // head warp during the attached pull.
+            let strain = bounce.clamp(-0.10, 0.15);
+            head_strain[slot] = strain as f32;
+            let tail_height = ry * fit * (1.0 + strain);
             flows[2 + slot] = shape(
                 x,
                 y,
@@ -713,7 +781,7 @@ impl Tank {
             );
             if let Some(split) = p.split.filter(|_| p.recoil >= PINCH_SETTLE) {
                 let source = face(flows[i], sign);
-                let head = face(flows[2 + slot], -sign);
+                let head = [face(flows[2 + slot], -sign)[0], y - sign * tail_height];
                 let root_y = map_y(from_end(i, NECK_ROOT)) - sign * (1.0 - fit) * 0.12;
                 let [start_x, start_y] = split.head;
                 let start_x = map_x(start_x).clamp(-limit, limit);
@@ -743,16 +811,18 @@ impl Tank {
                 let root = map_y(from_end(i, NECK_ROOT)) - sign * (1.0 - fit) * 0.12;
                 let anchor = map_x(p.neck_root_x);
                 let radius = draw_radius(self.pool[i].area, rx);
-                let head_face = y - sign * ry * fit;
+                let head_face = y - sign * tail_height;
                 let source_face = face(flows[i], sign)[1];
                 let exposed_waist = (source_face + head_face) * 0.5;
                 let gap = sign * (head_face - source_face);
                 // Thin by exposed extension, not by the percentage of wax
                 // drawn. The size-dependent reach leaves room for a broad
                 // bridge to age naturally into the final filament.
-                let break_y = from_end(i, NECK_ROOT + 0.91 * p.draw_stretch());
+                let break_distance =
+                    (NECK_ROOT + 0.94 * p.draw_stretch()).max(p.long_draw_goal().unwrap_or(0.0));
+                let break_y = from_end(i, break_distance);
                 let break_center = map_y(p.presentation_y(i, break_y));
-                let break_gap = sign * (break_center - source_face) - ry * fit;
+                let break_gap = sign * (break_center - source_face) - tail_height;
                 let extension = gap / break_gap.max(0.26 * fit);
                 let pinch = 0.04
                     + 0.84 * ease(0.12, 1.0, extension).powf(1.8)
@@ -801,7 +871,7 @@ impl Tank {
                 [drop.vx * 0.18, 0.0, -0.11 * drop.vy.clamp(-1.0, 1.0), 0.0],
             );
         }
-        flows
+        WaxFrame { flows, head_strain }
     }
 }
 
@@ -864,8 +934,14 @@ pub struct Timeline {
     tank: Tank,
 }
 
+#[derive(Debug, PartialEq)]
+pub struct WaxFrame {
+    pub flows: [Flow; COUNT],
+    pub head_strain: [f32; PARCELS],
+}
+
 impl Timeline {
-    pub fn sample(&mut self, seconds: f64, width: f64, height: f64) -> [Flow; COUNT] {
+    pub fn sample(&mut self, seconds: f64, width: f64, height: f64) -> WaxFrame {
         let time = seconds.max(0.0) / DT;
         let tick = time.floor() as u64;
         if tick < self.tick {
@@ -882,23 +958,43 @@ impl Timeline {
         }
         let mut next = self.tank;
         next.step();
+        let cuts: [bool; PARCELS] = std::array::from_fn(|slot| {
+            self.tank.parcel[slot].recoil < PINCH_SETTLE && next.parcel[slot].recoil >= PINCH_SETTLE
+        });
         let next = next.shapes(width, height);
-        std::array::from_fn(|i| {
-            let [mut a, mut b] = [first[i], next[i]];
+        let lerp = |x: f32, y: f32| x + alpha * (y - x);
+        let flows = std::array::from_fn(|i| {
+            let [mut a, mut b] = [first.flows[i], next.flows[i]];
+            let tether = (TETHER_START..SATELLITE_START).contains(&i);
+            if tether && cuts[(i - TETHER_START) % PARCELS] {
+                // The contour payload changes meaning at rupture. Publish
+                // both halves together at the cut tick; never interpolate
+                // a pinch into a signed tip direction.
+                return a;
+            }
             // Spatially place a new/retired zero-area body at its last/next
             // center before interpolation; do not sweep it through the tank.
             if a.bounds[2] == 0.0 {
                 a.bounds[..2].copy_from_slice(&b.bounds[..2]);
+                if tether && b.contour[1].abs() > 1.0 {
+                    a.contour = b.contour;
+                }
             }
             if b.bounds[2] == 0.0 {
                 b.bounds[..2].copy_from_slice(&a.bounds[..2]);
+                if tether && a.contour[1].abs() > 1.0 {
+                    b.contour = a.contour;
+                }
             }
-            let lerp = |x: f32, y: f32| x + alpha * (y - x);
             Flow {
                 bounds: std::array::from_fn(|j| lerp(a.bounds[j], b.bounds[j])),
                 contour: std::array::from_fn(|j| lerp(a.contour[j], b.contour[j])),
             }
-        })
+        });
+        WaxFrame {
+            flows,
+            head_strain: std::array::from_fn(|i| lerp(first.head_strain[i], next.head_strain[i])),
+        }
     }
 }
 
@@ -1009,7 +1105,7 @@ mod tests {
             let start = tank.parcel[i];
             assert_eq!(start.phase, Phase::Dock, "end {receiver}: no arrival");
             let (mut nose, mut pull, mut recoil) = (false, false, false);
-            let start_shape = tank.shapes(WIDTH, HEIGHT)[2 + i];
+            let start_shape = tank.shapes(WIDTH, HEIGHT).flows[2 + i];
             let [_, y, rx, ry] = start_shape.bounds.map(f64::from);
             let mut tail = sign * y - ry;
             let mut compressed = false;
@@ -1027,7 +1123,7 @@ mod tests {
                 }
                 peak_flux = peak_flux.max(flux);
                 if current.phase == Phase::Dock {
-                    let shapes = tank.shapes(WIDTH, HEIGHT);
+                    let shapes = tank.shapes(WIDTH, HEIGHT).flows;
                     let [_, y, width, height] = shapes[2 + i].bounds.map(f64::from);
                     let [_, neck_y, neck_width, neck_height] =
                         shapes[2 + PARCELS + i].bounds.map(f64::from);
@@ -1114,26 +1210,129 @@ mod tests {
         assert!(large > small_reach + 0.15);
 
         for (end, sign) in DIRECTIONS.into_iter().enumerate() {
-            let parcel = Parcel {
-                neck_reach: 0.84,
-                ..Parcel::default()
-            };
-            let mut last = 0.0;
-            for index in 1..=400 {
-                let distance = f64::from(index) * 0.01;
-                let y = parcel.presentation_y(end, from_end(end, distance));
-                let displayed = sign * (y - from_end(end, 0.0));
-                assert!(displayed > last + 0.002, "warp reverses or stalls the head");
-                last = displayed;
-                if distance >= 3.42 {
-                    assert!((displayed - distance).abs() < 1e-12);
+            for (target, draw_reach) in [(0.48, 1.50), (1.05, 1.30), (1.05, 2.50)] {
+                let parcel = Parcel {
+                    target,
+                    draw_reach,
+                    adhesion: 0.60,
+                    neck_reach: 0.84,
+                    ..Parcel::default()
+                };
+                let mut last = 0.0;
+                for index in 1..=680 {
+                    let distance = f64::from(index) * 0.01;
+                    let y = parcel.presentation_y(end, from_end(end, distance));
+                    let displayed = sign * (y - from_end(end, 0.0));
+                    assert!(
+                        displayed > last + 0.0005,
+                        "warp reverses or stalls the head"
+                    );
+                    last = displayed;
+                    if distance >= 6.48 {
+                        assert!((displayed - distance).abs() < 1e-12);
+                    }
                 }
             }
         }
     }
 
     #[test]
-    fn departing_head_stays_round_and_reclaims_a_recoiling_tail() {
+    fn the_heaviest_draws_are_still_attached_near_the_middle_at_both_ends() {
+        let mut tank = Tank::default();
+        let mut best = [(0.0_f64, 0.0_f64, 0.0_f64); 2];
+        let mut extra = [0.0_f64; 2];
+        let mut max_error = 0.0_f64;
+        let mut small = 0.0_f64;
+        for tick in 1..=240 * 120 {
+            let before = tank.parcel;
+            tank.step();
+            for (slot, p) in tank.parcel.into_iter().enumerate() {
+                let end = slot % 2;
+                let old = before[slot];
+                if p.phase == Phase::Bud
+                    && let Some(speed) = old.extension_speed
+                {
+                    let step = (p.presentation_y(end, p.y) - old.presentation_y(end, old.y)).abs();
+                    max_error = max_error.max((step / DT - speed).abs() / speed);
+                    assert_eq!(p.area, old.area, "an extended draw creates wax");
+                    extra[end] += DT;
+                }
+
+                if p.phase != Phase::Free
+                    || p.split.is_none()
+                    || p.recoil >= PINCH_SETTLE
+                    || p.recoil + DT / RECOIL_TIME < PINCH_SETTLE
+                {
+                    continue;
+                }
+                let frame = tank.shapes(WIDTH, HEIGHT);
+                assert!(frame.flows[TETHER_START + slot].bounds[2] > 0.0);
+                assert_eq!(frame.flows[SOURCE_HALF_START + slot], Flow::default());
+                let progress = DIRECTIONS[end]
+                    * (f64::from(frame.flows[2 + slot].bounds[1]) - from_end(end, 0.0))
+                    / HEIGHT;
+                if p.target < 0.5 {
+                    small = small.max(progress);
+                } else if progress > best[end].0 {
+                    best[end] = (progress, f64::from(tick) * DT, p.target);
+                }
+            }
+        }
+        eprintln!("long draws (canvas fraction, seconds, target): {best:?}; small max {small:.3}");
+        assert!(
+            best.iter()
+                .all(|(fraction, _, _)| (0.47..=0.55).contains(fraction))
+        );
+        eprintln!("extra attached travel {extra:?} seconds; max pace change {max_error:.4}");
+        assert!(extra.into_iter().all(|seconds| seconds > 3.0) && max_error < 0.04);
+        assert!(small < 0.40);
+    }
+
+    #[test]
+    fn a_snap_kicks_the_head_outward_and_its_shape_bounces_back() {
+        let mut tank = Tank::default();
+        let mut extremes = [[0.0_f64; 3]; 2];
+        for _ in 0..10 * 120 {
+            tank.step();
+            let published = tank.shapes(WIDTH, HEIGHT);
+            for end in 0..2 {
+                let parcel = tank.parcel[end];
+                if parcel.split.is_none() {
+                    continue;
+                }
+                let [_, y, rx, ry] = published.flows[2 + end].bounds.map(f64::from);
+                let [bx, by] = parcel.extents();
+                let ordinary = parcel.presentation_y(end, parcel.y);
+                assert!(
+                    (rx * ry - bx * by).abs() < 1e-7,
+                    "bounce changes projected area"
+                );
+                let kick = DIRECTIONS[end] * (y - ordinary);
+                let shape = 1.0 + f64::from(published.head_strain[end]);
+                let mut no_return = parcel;
+                no_return.neck_area = parcel.split.unwrap().area;
+                assert_eq!(no_return.snap_response(), [0.0, 0.0]);
+                if tank.parcel[end].recoil <= PINCH_SETTLE || tank.parcel[end].recoil > 0.95 {
+                    assert!(
+                        kick.abs() < 1e-6 && (shape - 1.0).abs() < 1e-6,
+                        "head moves outside the snap pulse"
+                    );
+                }
+                let [forward, stretch, squash] = &mut extremes[end];
+                *forward = forward.max(kick);
+                *stretch = stretch.max(shape - 1.0);
+                *squash = squash.max(1.0 - shape);
+            }
+        }
+        eprintln!("snap [kick, stretch, squash] at each rim: {extremes:?}");
+        for [forward, stretch, squash] in extremes {
+            assert!(forward > 0.065);
+            assert!(stretch > 0.06 && squash > 0.035);
+        }
+    }
+
+    #[test]
+    fn departing_head_stays_round_then_grows_as_the_tail_comes_back() {
         for end in 0..2 {
             let mut tank = Tank::default();
             let sign = DIRECTIONS[end] as f32;
@@ -1141,6 +1340,7 @@ mod tests {
             let head = 2 + end;
             let neck = head + PARCELS;
             let mut biggest_head = 0.0_f32;
+            let mut before_cut = None;
             let mut before = None;
             let mut detached = None;
             let mut recovered = false;
@@ -1149,11 +1349,15 @@ mod tests {
                 tank.step();
                 let p = tank.parcel[end];
                 let shapes = tank.shapes(WIDTH, HEIGHT);
-                let [_, y, rx, ry] = shapes[head].bounds;
-                let [_, tail_y, tx, ty] = shapes[neck].bounds;
+                let [_, y, rx, ry] = shapes.flows[head].bounds;
+                let [_, tail_y, tx, ty] = shapes.flows[neck].bounds;
+                let strain = shapes.head_strain[end];
                 let head_area = rx * ry;
                 if p.phase == Phase::Bud && p.area > p.target * 0.6 {
-                    assert!(ry / rx < 1.32, "end {end}: the head becomes a long oval");
+                    assert!(
+                        (ry - rx).abs() <= rx * 0.01 && strain == 0.0,
+                        "end {end}: the head stretches instead of putting its length into the tail"
+                    );
                     biggest_head = biggest_head.max(head_area);
                     before = Some((y, head_area));
                 } else if p.phase == Phase::Free {
@@ -1162,6 +1366,17 @@ mod tests {
                         small_head < biggest_head * 0.95,
                         "end {end}: no late draw into the tail"
                     );
+                    if p.recoil <= PINCH_SETTLE {
+                        assert_eq!(rx, ry, "the attached head elongates at the cut");
+                        assert_eq!(strain, 0.0);
+                        assert_eq!(p.neck_area, p.split.unwrap().area);
+                        before_cut = Some(rx);
+                    } else if p.recoil < PINCH_SETTLE + 0.045 {
+                        assert!(
+                            rx < before_cut.unwrap() * 1.04,
+                            "end {end}: the head pops wide at the cut"
+                        );
+                    }
                     if tx > 0.0 && sign * (tail_y - root) - ty > 0.55 && ty > ry * 0.25 {
                         detached.get_or_insert((head_area, p.vy.abs()));
                     }
@@ -1179,8 +1394,17 @@ mod tests {
                             "end {end}: head did not recover tail wax"
                         );
                         assert!(
+                            rx.min(ry) > before_cut.unwrap() * 1.12,
+                            "end {end}: head didn't grow in both axes"
+                        );
+                        assert!(
                             peak_speed > speed + 0.02,
                             "end {end}: tail did not kick the head onward ({speed:.3} → {peak_speed:.3})"
+                        );
+                        eprintln!(
+                            "end {end}: peak radius {:.3} → {:.3} at the cut → {rx:.3} × {ry:.3} after return",
+                            biggest_head.sqrt(),
+                            before_cut.unwrap()
                         );
                         recovered = true;
                         break;

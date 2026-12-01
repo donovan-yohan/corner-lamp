@@ -64,24 +64,28 @@ fn three_separate_wax_bodies_appear_in_multiple_portrait_poses() {
     fs::create_dir(&scratch.0).unwrap();
     let renderer = env::var_os("CORNER_LAMP_TEST_EXE")
         .unwrap_or_else(|| env!("CARGO_BIN_EXE_corner-lamp").into());
-    // Cover multiple circulation cycles and include quiet poses rather
-    // than assuming that the old launch schedule still lands on these frames.
-    let poses = ["16", "20", "28", "44", "56", "68", "76", "84"];
-    let counts = poses.map(|time| {
-        let path = scratch.0.join(format!("pose-{time}.png"));
-        let output = Command::new(&renderer)
-            .arg("--preview")
-            .arg(&path)
-            .args(["--size", "682x2560", "--time", time, "--preset", "citron"])
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        detached_bodies(path)
-    });
+    // Sample a full two minutes of circulation at a regular cadence after
+    // startup. Extra time attached shifts detached flight across cycles.
+    let poses: Vec<_> = (16..=120).step_by(4).map(|time| time.to_string()).collect();
+    let counts: Vec<_> = poses
+        .iter()
+        .map(|time| {
+            let path = scratch.0.join(format!("pose-{time}.png"));
+            let output = Command::new(&renderer)
+                .arg("--preview")
+                .arg(&path)
+                .args(["--size", "682x2560", "--time", time, "--preset", "citron"])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            detached_bodies(path)
+        })
+        .collect();
+    eprintln!("detached bodies at {poses:?}: {counts:?}");
     assert!(
         counts.iter().filter(|&&bodies| bodies >= 3).count() >= 3,
         "detached bodies at {poses:?}: {counts:?}"

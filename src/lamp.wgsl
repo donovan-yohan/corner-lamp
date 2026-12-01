@@ -183,28 +183,30 @@ fn reservoir_draw(p: vec2f, pool: Flow, tip: vec2f, direction: f32, waist_width:
     return vec2f(d, mix(pool.bounds.z, width, retract));
 }
 
+fn outgoing_draw(slot: u32, pool: Flow, direction: f32, pitch: vec2f) -> bool {
+    let head = scene.currents[2u + slot];
+    let neck = scene.currents[TETHER_START + slot];
+    let width = tether_waist(neck);
+    let waist_y = draw_end(neck, false).y;
+    return abs(neck.contour.y) <= 1.0 && head.bounds.z > 0.0
+        && width >= .92 * pitch.x && neck.bounds.w >= .92 * pitch.y
+        && direction * (head.bounds.y - neck.bounds.y) > 0.0
+        && direction * (waist_y - pool.bounds.y) > 1.02 * pool.bounds.w;
+}
+
+fn recoiling_draw(slot: u32, direction: f32) -> bool {
+    let half = scene.currents[SOURCE_HALF_START + slot];
+    return half.bounds.z > 0.0 && direction * half.contour.y > 1.0;
+}
+
 fn source_draw_slot(i: u32, pitch: vec2f) -> u32 {
     let pool = scene.currents[i];
     let direction = select(1.0, -1.0, i == 1u);
     if (pool.bounds.z <= 0.0 || pool.bounds.w <= 0.0) { return FLOW_COUNT; }
-    for (var slot = i; slot < 4u; slot += 2u) {
-        let head = scene.currents[2u + slot];
-        let neck = scene.currents[TETHER_START + slot];
-        let width = tether_waist(neck);
-        let waist_y = draw_end(neck, false).y;
-        if (abs(neck.contour.y) <= 1.0 && head.bounds.z > 0.0
-            && width >= .92 * pitch.x && neck.bounds.w >= .92 * pitch.y
-            && direction * (head.bounds.y - neck.bounds.y) > 0.0
-            && direction * (waist_y - pool.bounds.y) > 1.02 * pool.bounds.w) {
-            return TETHER_START + slot;
-        }
-    }
-    for (var slot = i; slot < 4u; slot += 2u) {
-        let half = scene.currents[SOURCE_HALF_START + slot];
-        if (half.bounds.z > 0.0 && direction * half.contour.y > 1.0) {
-            return SOURCE_HALF_START + slot;
-        }
-    }
+    if (outgoing_draw(i, pool, direction, pitch)) { return TETHER_START + i; }
+    if (outgoing_draw(i + 2u, pool, direction, pitch)) { return TETHER_START + i + 2u; }
+    if (recoiling_draw(i, direction)) { return SOURCE_HALF_START + i; }
+    if (recoiling_draw(i + 2u, direction)) { return SOURCE_HALF_START + i + 2u; }
     return FLOW_COUNT;
 }
 
@@ -223,7 +225,8 @@ fn liquid_wax(p: vec2f, pitch: vec2f, scatter: bool) -> Wax {
     if (scatter) {
         radiance = pigment(scene.colors[0].rgb) * (.135 * soft(bed, .105) + .059 * soft(bed, .245));
     }
-    let sources = vec2u(source_draw_slot(0u, pitch), source_draw_slot(1u, pitch));
+    let base_draw = source_draw_slot(0u, pitch);
+    let crown_draw = source_draw_slot(1u, pitch);
     for (var i = 0u; i < FLOW_COUNT; i++) {
         let body = scene.currents[i];
         let size = body.bounds.zw;
@@ -235,7 +238,7 @@ fn liquid_wax(p: vec2f, pitch: vec2f, scatter: bool) -> Wax {
         let recoil = tether && abs(contour.y) > 1.0;
         let source_index = i % 2u;
         let source_sign = select(1.0, -1.0, source_index == 1u);
-        let owned = sources[source_index];
+        let owned = select(base_draw, crown_draw, source_index == 1u);
         let from_pool = i < 2u && owned < FLOW_COUNT;
         let source_recoil = owned >= SOURCE_HALF_START && owned < TETHER_END;
         var tip = vec2f(0.0);

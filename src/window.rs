@@ -38,6 +38,21 @@ use crate::{
 
 const PALETTE_TICK: Duration = Duration::from_secs(15);
 const RETRY_TICK: Duration = Duration::from_millis(16);
+
+fn request_animation_after(ctx: &egui::Context, remaining: Duration) {
+    if remaining.is_zero() {
+        ctx.request_repaint();
+        return;
+    }
+    // egui wakes one predicted frame early. Animation admission uses a hard
+    // monotonic deadline, so an early pass can only re-present the old art
+    // and request an immediate repaint again. Cancel just that lead time.
+    let lead = ctx
+        .input(|input| Duration::try_from_secs_f32(input.predicted_dt))
+        .unwrap_or_default();
+    ctx.request_repaint_after(remaining.saturating_add(lead));
+}
+
 const CONTROLS_SHORTCUT: egui::KeyboardShortcut = egui::KeyboardShortcut::new(
     if cfg!(target_os = "macos") {
         egui::Modifiers::MAC_CMD.plus(egui::Modifiers::COMMAND)
@@ -788,7 +803,7 @@ impl Lamp {
         if let Some(next) = self.next_animation {
             // Read back the feed on the art cadence while moving; do not run
             // an extra full-window repaint loop just to check its GPU fence.
-            ctx.request_repaint_after(next.saturating_duration_since(Instant::now()));
+            request_animation_after(ctx, next.saturating_duration_since(Instant::now()));
         } else {
             if busy && (draw || sample) {
                 ctx.request_repaint_after(RETRY_TICK);

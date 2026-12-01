@@ -21,7 +21,7 @@ use winit::{
 use super::{Desktop, Request, Session, Signal, desktop};
 use crate::{
     playback,
-    window::{Lamp, tray::Tray},
+    window::{Lamp, SettingsSurface, tray::Tray},
 };
 
 const TITLE: &str = "Corner Lamp Preferences";
@@ -36,6 +36,14 @@ pub(in crate::window) struct DesktopApp {
 struct State {
     lamp: Lamp,
     session: Session,
+}
+
+impl State {
+    fn close_preferences(&mut self, generation: u64) {
+        if self.session.close(generation) {
+            self.lamp.close_settings(SettingsSurface::Separate);
+        }
+    }
 }
 
 impl DesktopApp {
@@ -81,7 +89,7 @@ impl eframe::App for DesktopApp {
         {
             // The root also sees native close requests, even if the child is
             // currently minimized and its UI callback won't execute.
-            state.session.close(generation);
+            state.close_preferences(generation);
         }
         let before = state
             .session
@@ -207,7 +215,7 @@ fn preferences_ui(
     let before = state.lamp.control_status(window.as_deref());
     let done = !close && state.lamp.preferences_panel(ui, window.as_deref());
     if close || done {
-        state.session.close(generation);
+        state.close_preferences(generation);
         ctx.send_viewport_cmd(Cmd::Visible(false));
     }
     if close || done || before != state.lamp.control_status(window.as_deref()) {

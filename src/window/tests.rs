@@ -66,6 +66,29 @@ fn fixture_lamp(ctx: &egui::Context) -> Lamp {
 }
 
 #[test]
+fn animation_alarm_keeps_an_early_wake_from_becoming_an_immediate_repaint() {
+    let ctx = egui::Context::default();
+    for predicted_dt in [1.0 / 60.0, 1.0 / 144.0] {
+        for ms in [33.333, 10.0, 3.0, 0.5, 0.0] {
+            let input = || egui::RawInput {
+                predicted_dt,
+                ..Default::default()
+            };
+            for _ in 0..3 {
+                let _ = ctx.run_ui(input(), |_| {});
+            }
+            let remaining = Duration::from_secs_f64(ms / 1000.0);
+            let output = ctx.run_ui(input(), |ui| request_animation_after(ui.ctx(), remaining));
+            let repaint = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            assert_eq!(
+                repaint, remaining,
+                "predicted_dt={predicted_dt}; {ms} ms until wax draw"
+            );
+        }
+    }
+}
+
+#[test]
 fn every_solar_phase_and_preview_use_the_same_default_and_saved_glow() {
     let canvas = Canvas::new([341, 1280], [682.0, 2560.0]);
     let day = SolarDay::FIXED_LOCAL;

@@ -183,6 +183,52 @@ fn both_reservoirs_keep_their_light_through_the_rendered_cut() {
     }
 }
 
+#[test]
+fn recoiling_blob_glow_fades_across_the_open_glass() {
+    use crate::scene::SolarLook;
+    let gpu = Gpu::new(&Gpu::adapter(&instance(), None).unwrap()).unwrap();
+    let (palette, intensity) = SolarLook {
+        colors: [0x299fff, 0x2c7dff, 0x4335d9, 0x574484],
+        brightness: 0.64,
+    }
+    .project(0.64);
+    let frame = Uniforms::new(
+        Canvas::new([341, 1280], [682.0, 2560.0]),
+        5665.0 / 120.0,
+        palette,
+        intensity,
+        2.75,
+    )
+    .with_solar_glass()
+    .with_glow_spread(2.15);
+    let lit = render(&gpu, &frame, "recoil-edge");
+    let mut without = frame;
+    without.currents[3].bounds[2] = 0.0;
+    let control = render(&gpu, &without, "");
+    // Isolate this blob's blue light in the open glass above its recoiling tip.
+    // Average across the scanline so dithering is not measured as a hard edge.
+    let row = |y: usize| {
+        (20..320)
+            .map(|x| {
+                let k = 3 * (341 * y + x) + 2;
+                f32::from(lit[k]) - f32::from(control[k])
+            })
+            .sum::<f32>()
+            / 300.0
+    };
+    let peak = (261..300)
+        .map(|y| (row(y) - row(y - 1)).abs())
+        .fold(0.0, f32::max);
+    eprintln!(
+        "recoil halo: peak row step {peak:.2}, light above old edge {:.2}",
+        row(276)
+    );
+    assert!(
+        peak < 1.0 && row(276) > 2.0,
+        "clipped or missing recoil halo"
+    );
+}
+
 fn isolated_piece(frame: &mut Uniforms, slot: usize, x: f32) {
     frame.currents[slot].bounds = [x, CENTER_Y, 0.10, 0.115];
 }

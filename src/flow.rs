@@ -8,7 +8,7 @@ pub struct Flow {
     pub bounds: [f32; 4], // center x, y; half-width scale, half-height
     // Blob: relative lean, crook, flare, waist.
     // Tether: world lean, pinch fraction, cap padding, world waist offset.
-    // Split half: world lean, signed tip direction (±2), cap padding, unused.
+    // Split half: world lean, signed tip direction (±2), cap padding, recoil progress.
     pub contour: [f32; 4],
 }
 

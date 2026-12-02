@@ -75,6 +75,22 @@ fn flow_distance(delta: vec2f, size: vec2f, c: vec4f, pull: vec2f) -> f32 {
     return (r - 1.0) * max(.0001, r) / max(.0001, metric);
 }
 
+// Conservative support for flow_distance, whose metric is not Euclidean
+// distance to the box. For r >= 1, distance >= (r - 1) * shortest_axis.
+fn mass_glow_supported(delta: vec2f, size: vec2f, c: vec4f, pull: vec2f, reach: f32) -> bool {
+    let span = 1.0 + pull.x;
+    // Outside the strained tip the inverse warp continues at this slope.
+    let slope = 1.0 - 4.0 * pull.x / span;
+    let narrow = (1.0 - abs(c.z) - max(0.0, c.w)) * min(1.0, slope);
+    let shortest_axis = min(size.x * narrow, size.y);
+    if (shortest_axis <= 0.0 || slope <= 0.0) { return true; }
+    let extra = reach / shortest_axis;
+    let axial = select(1.0 + extra, span + extra / slope, delta.y * pull.y > 0.0);
+    let wide = (1.0 + abs(c.z) + max(0.0, -c.w) + .08 * abs(c.y)) * max(1.0, slope);
+    let spine = abs(c.x) + abs(c.y) + .33 * min(1.0, abs(c.x));
+    return all(abs(delta) <= size * vec2f(spine + wide * (1.0 + extra), axial));
+}
+
 // A concave neck between two bearings, with short rounded ends buried in
 // the masses. Neither the signed depth nor the halo uses the ellipse metric.
 // Return signed distance and the local half-width used for emission.
@@ -278,11 +294,9 @@ fn liquid_wax(p: vec2f, pitch: vec2f, scatter: bool) -> Wax {
         let y_bound = select(abs(delta.y) - limits.y, max(-source_sign * delta.y - limits.y, source_sign * (p.y - tip.y)), from_pool);
         let outside = max(abs(delta.x) - limits.x, y_bound);
         let close_support = owns_contour && outside <= select(.12, .75, scatter);
-        // A reservoir keeps emitting past its neck's contour handoff. Use
-        // the mass's own bounds, not the neck tip's one-sided gate.
-        let outer_bound = max(abs(delta.x) - limits.x, abs(delta.y) - limits.y);
         let radius = min(size.x, size.y);
-        let mass_support = scatter && !tether && outer_bound < bloom_reach;
+        // Independent of the neck's one-sided contour ownership.
+        let mass_support = scatter && !tether && mass_glow_supported(delta, size, contour, pull, bloom_reach);
         let strand_support = scatter && (tether || from_pool) && outside < .75;
         if (!close_support && !mass_support && !strand_support) { continue; }
         // Fade the pinched waist out of the field, including contact, before

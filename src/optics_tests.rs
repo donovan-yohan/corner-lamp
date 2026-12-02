@@ -282,6 +282,139 @@ fn glow_spread_reaches_open_glass_without_a_dark_moat() {
 }
 
 #[test]
+fn night_broad_wax_glow_falls_away_without_a_close_rim() {
+    use crate::scene::{DEFAULT_GLOW_SPREAD, MAX_GLOW_SPREAD, MIN_GLOW_SPREAD, SolarLook};
+
+    let gpu = Gpu::new(&Gpu::adapter(&instance(), None).unwrap()).unwrap();
+    let [w, h] = [682, 2560];
+    let (palette, intensity) = SolarLook {
+        colors: [0x299fff, 0x2c7dff, 0x4335d9, 0x574484],
+        brightness: 0.64,
+    }
+    .project(0.64);
+    let night = |time| {
+        Uniforms::new(
+            Canvas::new([w, h], [682.0, 2560.0]),
+            time,
+            palette,
+            intensity,
+            2.75,
+        )
+        .with_solar_glass()
+        .with_glow_spread(2.15)
+    };
+    if std::env::var_os("CORNER_LAMP_TEST_EVIDENCE").is_some() {
+        for time in [13, 28, 43, 59] {
+            render(
+                &gpu,
+                &night(f64::from(time)),
+                &format!("custom-night-motion-{time}"),
+            );
+        }
+    }
+
+    let mut empty = night(28.0);
+    empty.currents.fill(Flow::default());
+    empty.bubbles.fill([-4.0, -4.0, 0.01, 0.0]);
+    let glass = render(&gpu, &empty, "custom-night-empty");
+    let pixel = |rgb: &[u8], x: i32, y: i32| {
+        let i = (y as usize * w as usize + x as usize) * 3;
+        [rgb[i], rgb[i + 1], rgb[i + 2]]
+    };
+    let x = w as i32 / 2;
+    let y = h as i32 / 2;
+    for (slot, name, bounds, edge, direction, center) in [
+        (
+            2,
+            "body",
+            [0.0, 4.0, 0.25, 0.25],
+            [x + 80, y],
+            [1, 0],
+            [x, y],
+        ),
+        (
+            0,
+            "base",
+            [0.0, -0.035, 0.60, 0.285],
+            [x, h as i32 - 80],
+            [0, -1],
+            [x, h as i32 - 16],
+        ),
+        (
+            1,
+            "crown",
+            [0.0, 8.035, 0.60, 0.285],
+            [x, 80],
+            [0, 1],
+            [x, 16],
+        ),
+    ] {
+        let mut wax = empty;
+        wax.currents[slot].bounds = bounds;
+        wax.optics[0] = 0.0;
+        let unlit = render(&gpu, &wax, &format!("custom-night-{name}-unlit"));
+        wax.optics[0] = 2.75;
+        let mut profiles = Vec::new();
+        for (label, spread) in [
+            ("tight", MIN_GLOW_SPREAD),
+            ("saved", 2.15),
+            ("default", DEFAULT_GLOW_SPREAD),
+            ("wide", MAX_GLOW_SPREAD),
+        ] {
+            let lit = render(
+                &gpu,
+                &wax.with_glow_spread(spread),
+                &format!("custom-night-{name}-{label}"),
+            );
+            assert_eq!(
+                pixel(&unlit, center[0], center[1]),
+                pixel(&lit, center[0], center[1])
+            );
+            let lift = [8, 28, 52, 96, 180, 244].map(|gap| {
+                (-5..=5)
+                    .map(|u| {
+                        let px = edge[0] + direction[0] * gap + direction[1] * u;
+                        let py = edge[1] + direction[1] * gap + direction[0] * u;
+                        let a = pixel(&lit, px, py);
+                        let b = pixel(&glass, px, py);
+                        [0.213, 0.715, 0.072]
+                            .iter()
+                            .enumerate()
+                            .map(|(i, k)| k * (f32::from(a[i]) - f32::from(b[i])))
+                            .sum::<f32>()
+                    })
+                    .sum::<f32>()
+                    / 11.0
+            });
+            eprintln!(
+                "{:?} custom Night {name} {label}: {lift:?}",
+                gpu.info.backend
+            );
+            profiles.push(lift);
+        }
+        for lift in &profiles {
+            assert!(
+                lift[0] - lift[1] < 9.0,
+                "{name}: steep close-contour band: {lift:?}"
+            );
+            assert!(
+                lift.windows(2).all(|p| p[1] <= p[0] + 1.0),
+                "{name}: detached halo: {lift:?}"
+            );
+        }
+        let [tight, saved, default, wide] = profiles.try_into().unwrap();
+        assert!(
+            saved[0] > saved[3] + 4.0 && saved[3] > saved[5] + 3.0 && saved[5] > 2.0,
+            "{name}: the haze must fall off and retain a far tail: {saved:?}"
+        );
+        assert!(
+            saved[5] > tight[5] + 2.0 && wide[5] > default[5] + 1.0,
+            "{name}: reach control no longer extends the haze"
+        );
+    }
+}
+
+#[test]
 fn two_wax_emitters_add_light_in_the_open_gap() {
     let gpu = Gpu::new(&Gpu::adapter(&instance(), None).unwrap()).unwrap();
     let empty = fixture();

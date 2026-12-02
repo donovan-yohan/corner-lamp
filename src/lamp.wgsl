@@ -268,8 +268,12 @@ fn liquid_wax(p: vec2f, pitch: vec2f, scatter: bool) -> Wax {
         // A reservoir keeps emitting past its neck's contour handoff. Use
         // the mass's own bounds, not the neck tip's one-sided gate.
         let outer_bound = max(abs(delta.x) - limits.x, abs(delta.y) - limits.y);
-        let wide_support = scatter && bloom_gain > 0.0 && !tether
-            && min(size.x, size.y) > .045 && outer_bound < bloom_reach;
+        let radius = min(size.x, size.y);
+        // Only broad solar wax uses the softer core. Cross-fade by size
+        // so shrinking wax does not switch its lighting on a single tick.
+        let diffuse = select(0.0, smoothstep(.045, .075, radius), scene.grade.y > .5 && !tether);
+        let wide_support = scatter && (bloom_gain > 0.0 || diffuse > 0.0) && !tether
+            && radius > .045 && outer_bound < bloom_reach;
         if (!close_support && !wide_support) { continue; }
         // Fade the pinched waist out of the field, including contact, before
         // its cross-section disappears into a single sampled column.
@@ -307,7 +311,10 @@ fn liquid_wax(p: vec2f, pitch: vec2f, scatter: bool) -> Wax {
             second = min(second, max(closest, d));
             closest = min(closest, d);
         }
-        let close_scatter = scatter && close_support && d < .68;
+        // A drawn pool owns part of the thin neck too. Keep that strand's
+        // local light; only its broad cross-sections lose the close halo.
+        let close_gain = 1.0 - diffuse * select(1.0, smoothstep(.25, .88, emission), from_pool);
+        let close_scatter = scatter && close_support && d < .68 && close_gain > 0.0;
         if (close_scatter) {
             let gap = max(0.0, d);
             var glow_y = body.bounds.y;
@@ -316,13 +323,12 @@ fn liquid_wax(p: vec2f, pitch: vec2f, scatter: bool) -> Wax {
             }
             let dye = pigment(palette(glow_y / scene.optics.z));
             let glow_color = mix(dye, vec3f(.99, .39, .235), .10);
-            // A close halo hugs the actual silhouette. A wider, softer lobe
-            // falls into the surrounding liquid; emitters add in open space.
+            // Local support for the bed, thin forms and manual palettes.
             let taper = (1.0 - smoothstep(.45, .68, gap)) * (1.0 - smoothstep(.55, .75, outside));
             let spread = select(1.0, mix(.30, 1.0, emission), tether || from_pool);
             let energy = .252 * soft(gap, .138 * spread) + .071 * soft(gap, .315 * spread);
             let strength = select(smoothstep(.015, .14, sqrt(size.x * size.y)), emission, tether || from_pool);
-            radiance += glow_color * energy * taper * coverage * strength;
+            radiance += glow_color * energy * taper * coverage * strength * close_gain;
         }
         if (wide_support) {
             // The thick pool carries its own light through the draw; don't
@@ -334,13 +340,21 @@ fn liquid_wax(p: vec2f, pitch: vec2f, scatter: bool) -> Wax {
             let gap = max(0.0, bloom_distance);
             if (gap < bloom_reach) {
                 let taper = 1.0 - smoothstep(.64 * bloom_reach, bloom_reach, gap);
-                let body_gain = smoothstep(.045, .24, min(size.x, size.y));
+                let body_gain = smoothstep(.045, .24, radius);
                 // Nonzero falloff right at the rim, plus a weaker, longer
                 // tail. A single broad Gaussian flattens into a bright band.
                 let profile = .61 * exp2(-gap / bloom_core) + .39 * exp2(-gap / bloom_tail);
                 let glow_y = sat(body.bounds.y / scene.optics.z);
                 let halo_color = mix(pigment(palette(glow_y)), vec3f(.99, .39, .235), .10);
-                bloom += halo_color * (.265 * bloom_gain * profile * taper * coverage * body_gain);
+                // Broad solar wax lights the liquid without the silhouette
+                // spill gate. Its soft core exists even at minimum spread;
+                // the spread control still adds the same long tail.
+                var energy = .265 * bloom_gain * profile * taper * coverage * body_gain;
+                if (diffuse > 0.0 && gap < .66) {
+                    energy += .060 * diffuse * smoothstep(.015, .14, sqrt(size.x * size.y))
+                        * exp2(-gap / .145) * (1.0 - smoothstep(.44, .66, gap)) * coverage;
+                }
+                bloom += halo_color * energy;
             }
         }
     }

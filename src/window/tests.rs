@@ -75,10 +75,12 @@ fn animation_alarm_keeps_an_early_wake_from_becoming_an_immediate_repaint() {
                 ..Default::default()
             };
             for _ in 0..3 {
-                let _ = ctx.run_ui(input(), |_| {});
+                // This timing fixture has no renderer to upload font textures to.
+                ctx.run_ui(input(), |_| {}).textures_delta.clear();
             }
             let remaining = Duration::from_secs_f64(ms / 1000.0);
-            let output = ctx.run_ui(input(), |ui| request_animation_after(ui.ctx(), remaining));
+            let mut output = ctx.run_ui(input(), |ui| request_animation_after(ui.ctx(), remaining));
+            output.textures_delta.clear();
             let repaint = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
             assert_eq!(
                 repaint, remaining,

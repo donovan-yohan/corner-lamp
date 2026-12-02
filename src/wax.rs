@@ -899,7 +899,7 @@ fn recoil_half(
         (root + tip) * 0.5,
         radius,
         0.5 * len + cap,
-        [(tip_x - x) * 0.5 * sign, sign * 2.0, cap, 0.0],
+        [(tip_x - x) * 0.5 * sign, sign * 2.0, cap, pull],
     )
 }
 

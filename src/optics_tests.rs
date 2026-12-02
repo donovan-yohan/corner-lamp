@@ -64,6 +64,125 @@ fn fixture() -> Uniforms {
     frame
 }
 
+#[test]
+fn moving_neck_glow_follows_the_spread_on_both_sides_of_the_cut() {
+    let gpu = Gpu::new(&Gpu::adapter(&instance(), None).unwrap()).unwrap();
+    for solar in [false, true] {
+        let mut empty = fixture();
+        if solar {
+            empty = empty.with_solar_glass();
+        }
+        empty.optics[0] = 2.75;
+        for (slot, direction) in [
+            (6, 0.0),
+            (7, 0.0),
+            (6, 2.0),
+            (7, -2.0),
+            (10, -2.0),
+            (11, 2.0),
+        ] {
+            let mut frame = empty;
+            frame.currents[slot] = Flow {
+                bounds: [0.0, CENTER_Y, 0.08, 0.24],
+                contour: [0.0, direction, 0.04, 0.0],
+            };
+            let tight = render(&gpu, &frame.with_glow_spread(1.0), "");
+            let wide = render(&gpu, &frame.with_glow_spread(2.15), "");
+            // Open glass beside the working cross-section, not the wax itself.
+            let lift = (30..=40)
+                .map(|x| luma_at(&wide, x, 0) - luma_at(&tight, x, 0))
+                .sum::<f32>()
+                / 11.0;
+            eprintln!("solar {solar}, slot {slot}, direction {direction}, spread lift {lift}");
+            assert!(
+                lift > 1.0,
+                "neck does not respond to the shared spread control"
+            );
+        }
+    }
+}
+
+#[test]
+fn both_reservoirs_keep_their_light_through_the_rendered_cut() {
+    use crate::{flow::SOURCE_HALF_START, scene::SolarLook};
+    let gpu = Gpu::new(&Gpu::adapter(&instance(), None).unwrap()).unwrap();
+    let (palette, intensity) = SolarLook {
+        colors: [0x299fff, 0x2c7dff, 0x4335d9, 0x574484],
+        brightness: 0.64,
+    }
+    .project(0.64);
+    let canvas = Canvas::new([341, 1280], [682.0, 2560.0]);
+    let make = |tick: f64| {
+        Uniforms::new(canvas, tick / 120.0, palette, intensity, 2.75)
+            .with_solar_glass()
+            .with_glow_spread(2.15)
+    };
+    for (end, cut) in [(0, 533.0), (1, 5653.0)] {
+        let before = make(cut - 0.02);
+        let after = make(cut + 0.02);
+        assert_eq!(before.currents[SOURCE_HALF_START + end].bounds[2], 0.0);
+        assert!(after.currents[SOURCE_HALF_START + end].bounds[2] > 0.0);
+        let frames = [before, after].map(|scene| {
+            let lit = render(&gpu, &scene, "");
+            let mut off = scene;
+            off.optics[0] = 0.0;
+            let unlit = render(&gpu, &off, "");
+            (lit, unlit)
+        });
+        // Exclude moving silhouettes: require visibly illuminated liquid on
+        // both frames. Average over small patches to reject single-pixel AA.
+        let lift = |frame: &(Vec<u8>, Vec<u8>), k: usize| {
+            [0.213, 0.715, 0.072]
+                .iter()
+                .enumerate()
+                .map(|(c, w)| w * (f32::from(frame.0[k + c]) - f32::from(frame.1[k + c])))
+                .sum::<f32>()
+        };
+        let mut peak = 0.0_f32;
+        let mut worst = (0, 0, 0.0);
+        let mut count = 0;
+        for y in ((if end == 0 { 640 } else { 0 })..(if end == 0 { 1277 } else { 637 })).step_by(3)
+        {
+            for x in (0..338).step_by(3) {
+                let mut change = 0.0;
+                let mut glass = true;
+                for dy in 0..3 {
+                    for dx in 0..3 {
+                        let k = 3 * ((y + dy) * 341 + x + dx);
+                        let [a, b] = frames.each_ref().map(|f| lift(f, k));
+                        glass &= a.min(b) > 3.0
+                            && (0..3).all(|c| frames[0].1[k + c].abs_diff(frames[1].1[k + c]) <= 2);
+                        change += b - a;
+                    }
+                }
+                if glass {
+                    count += 1;
+                    if change.abs() / 9.0 > peak {
+                        peak = change.abs() / 9.0;
+                        worst = (x, y, change / 9.0);
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "end {end}, split tick {cut}, lit glass patches {count}, peak luma jump {peak:.2} at {worst:?}"
+        );
+        assert!(
+            count > 100 && peak < 10.0,
+            "abrupt change in the open glass at the cut"
+        );
+        if std::env::var_os("CORNER_LAMP_TEST_EVIDENCE").is_some() {
+            for frame in 0..36 {
+                render(
+                    &gpu,
+                    &make(cut - 51.0 + f64::from(frame) * 3.0),
+                    &format!("break-{end}-{frame:02}"),
+                );
+            }
+        }
+    }
+}
+
 fn isolated_piece(frame: &mut Uniforms, slot: usize, x: f32) {
     frame.currents[slot].bounds = [x, CENTER_Y, 0.10, 0.115];
 }

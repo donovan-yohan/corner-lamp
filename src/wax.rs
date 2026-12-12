@@ -37,10 +37,37 @@ impl HeightMap {
     }
 
     fn for_flight(height: f64) -> Option<Self> {
-        // Tiny canvases already scale the bodies down. Fade back to the old
-        // trajectory there instead of dividing by vanishing travel room.
-        let gain = ease(2.0, 3.0, height);
-        (gain > 0.0 && height < HEIGHT).then(|| Self::new(HEIGHT + (height - HEIGHT) * gain))
+        // Even a tiny, unretimed canvas needs its projection on a live resize.
+        (height != HEIGHT).then(|| Self::new(height))
+    }
+
+    fn compensated(&self) -> bool {
+        self.height > 2.0 && self.height < HEIGHT
+    }
+
+    fn blend(self, authored: f64, compact: f64) -> f64 {
+        // Return both speed and contact distance to the authored path as
+        // the window shrinks. Both inputs are in displayed units.
+        compact + (authored - compact) * (1.0 - ease(2.0, 2.5, self.height))
+    }
+
+    fn authored_step(self, start: f64, end: f64) -> f64 {
+        // Round the authored speed change at the two projection knees.
+        // Shrink the transition with the extra space above the tiny canvas.
+        let center = (start + end) * 0.5;
+        let distance = center.min(HEIGHT - center);
+        let radius = (self.height - 2.0).sqrt();
+        let rim = self.edge / EDGE;
+        let middle = (self.height - 2.0 * self.edge) / (HEIGHT - 2.0 * EDGE);
+        let t = ease(EDGE - radius, EDGE + radius, distance);
+        (end - start) * (rim + (middle - rim) * t)
+    }
+
+    fn cruise_scale(self) -> f64 {
+        // In small windows fade the speed, not the coordinate map. A second
+        // map would change the visible pace where the rim meets the middle.
+        let gain = ease(2.0, 3.0, self.height);
+        self.height / (HEIGHT + (self.height - HEIGHT) * gain)
     }
 
     fn project(self, y: f64) -> f64 {
@@ -127,7 +154,7 @@ struct Docking {
     y: f64,
     vy: f64,
     extents: [f64; 2],
-    start_progress: f64,
+    start_progress: Option<f64>,
 }
 
 #[derive(Clone, Copy)]
@@ -208,6 +235,7 @@ impl Parcel {
             return;
         };
 
+        let cruise = dy * map.cruise_scale();
         let kick = DIRECTIONS[end] * self.snap_response()[0];
         let start = self.presentation_y(end, self.y) + previous_kick;
         let ordinary = self.presentation_y(end, self.y + dy) + kick;
@@ -217,13 +245,18 @@ impl Parcel {
         // inherit a speed jump when the head crosses the projection knee.
         let step = if let Some(split) = &mut self.split {
             let entry = *split.recoil_step.get_or_insert(map.project(ordinary) - y);
-            entry + (dy - entry) * ease(release, 1.0, self.recoil)
+            entry + (cruise - entry) * ease(release, 1.0, self.recoil)
         } else {
-            dy
+            cruise
         };
         // Fade the source lift back in as the ends regain their full
         // size, meeting the authored path at nominal height.
         let authored = ease(EDGE / EDGE_SHARE, HEIGHT, map.height);
+        let step = if map.height < 2.5 {
+            map.blend(map.authored_step(start, ordinary), step)
+        } else {
+            step
+        };
         let shown = y + step + (ordinary - start - step) * authored;
         self.y = self.unpresent_y(end, map.unproject(shown) - kick);
     }
@@ -405,13 +438,22 @@ fn ease(start: f64, end: f64, value: f64) -> f64 {
 impl Tank {
     fn set_flight(&mut self, flight: Option<HeightMap>) {
         if self.flight != flight {
+            let previous = self.flight;
             self.flight = flight;
             for (slot, p) in self.parcel.iter_mut().enumerate() {
                 if p.phase == Phase::Dock {
                     // Rebase only the remaining pull. The contact and wax
                     // transfer keep their original progress and deadline.
-                    p.dock.start_progress = p.dock.progress;
                     p.dock.y = p.presentation_y(slot % 2, p.y);
+                    // Unretimed flights store velocity in authored units.
+                    // Once rebased, the pull always runs in display space.
+                    if let Some(map) = previous.filter(|m| !m.compensated())
+                        && p.dock.start_progress.is_none()
+                    {
+                        let y = p.dock.y;
+                        p.vy = (map.project(y) - map.project(y - p.vy * DT)) / DT;
+                    }
+                    p.dock.start_progress = Some(p.dock.progress);
                     p.dock.vy = p.vy;
                 }
             }
@@ -674,27 +716,36 @@ impl Tank {
                     let lane = if follower { 0.48 } else { 0.28 };
                     p.vx += ((p.side * lane - p.x) * 1.24 - 1.28 * p.vx) * DT;
                     p.x += p.vx * DT;
-                    p.advance_free_y(i, self.flight, previous_kick);
+                    let flight = self.flight.filter(HeightMap::compensated);
+                    let previous_y = p.presentation_y(i, p.y) + previous_kick;
+                    p.advance_free_y(i, flight, previous_kick);
                     p.strain.step(0.11 * p.vy.abs());
                     // Catch the leading tip before contact. Wax is still owned
                     // by the parcel until it has stretched into the receiver.
                     let reach = 0.14 + 0.15 * p.area.min(1.0);
                     let lip = from_end(receiver, self.pool[receiver].resting_lip());
                     let extents = p.extents();
-                    let gap = if let Some(map) = self.flight {
-                        map.project(p.presentation_y(i, p.y)) - map.project(lip)
+                    let contact = lip - direction * (extents[1] + reach);
+                    let shown = p.presentation_y(i, p.y);
+                    let gap = if let Some(map) = flight {
+                        let fit = (map.height / 3.0).min(1.0);
+                        let compact = map.project(lip) - direction * (extents[1] + reach) * fit;
+                        map.project(shown) - map.blend(map.project(contact), compact)
                     } else {
-                        p.y - lip
+                        p.y - contact
                     };
-                    if p.neck_area == 0.0 && direction * gap >= -extents[1] - reach {
+                    if p.neck_area == 0.0 && direction * gap >= 0.0 {
+                        if let Some(map) = flight {
+                            p.vy = (map.project(shown) - map.project(previous_y)) / DT;
+                        }
                         p.dock = Docking {
                             progress: 0.0,
                             duration: 1.65 + 1.36 * p.area.sqrt(),
                             area: p.area,
-                            y: p.presentation_y(i, p.y),
+                            y: shown,
                             vy: p.vy,
                             extents,
-                            start_progress: 0.0,
+                            start_progress: None,
                         };
                         p.phase = Phase::Dock;
                     }
@@ -705,23 +756,33 @@ impl Tank {
                     p.dock.progress = (previous + DT / p.dock.duration).min(1.0);
                     let dock = p.dock;
                     let u = dock.progress;
-                    // Carry incoming velocity into a monotone cubic pull.
-                    // Limit the tangent so even a fast drop cannot overshoot
-                    // and travel away from the receiver at the end.
+                    // Carry incoming velocity into a monotone pull. Only a
+                    // resize changes the start of the curve, not the deadline.
                     let goal = from_end(receiver, -0.34);
-                    let project = |y| self.flight.map_or(y, |map| map.project(y));
-                    let remaining = 1.0 - dock.start_progress;
-                    let t = (u - dock.start_progress) / remaining;
+                    let metric = self
+                        .flight
+                        .filter(|m| m.compensated() || dock.start_progress.is_some());
+                    let project = |y| metric.map_or(y, |map| map.project(y));
+                    let start_progress = dock.start_progress.unwrap_or(0.0);
+                    let remaining = 1.0 - start_progress;
+                    let t = (u - start_progress) / remaining;
                     let start = project(dock.y);
                     let travel = project(goal) - start;
                     let entry = if travel == 0.0 {
                         0.0
                     } else {
-                        (dock.vy * dock.duration * remaining / travel).clamp(0.0, 3.0)
+                        (dock.vy * dock.duration * remaining / travel).max(0.0)
                     };
-                    let y = start + travel * (ease(0.0, 1.0, t) + entry * t * (1.0 - t).powi(2));
+                    let pull = if dock.start_progress.is_some() && entry > 3.0 {
+                        // Less room than a monotone cubic needs after shrinking.
+                        // Match the incoming slope without overshooting the lip.
+                        1.0 - (1.0 - t).powf(entry)
+                    } else {
+                        ease(0.0, 1.0, t) + entry.min(3.0) * t * (1.0 - t).powi(2)
+                    };
+                    let y = start + travel * pull;
                     p.vy = (y - project(p.presentation_y(i, p.y))) / DT;
-                    p.y = p.unpresent_y(i, self.flight.map_or(y, |map| map.unproject(y)));
+                    p.y = p.unpresent_y(i, metric.map_or(y, |map| map.unproject(y)));
                     let grip = ease(0.0, 0.27, u);
                     p.vx += (3.8 * grip * (pool.x - p.x) - (1.24 + grip * 3.4) * p.vx) * DT;
                     p.x += p.vx * DT;

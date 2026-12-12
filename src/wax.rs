@@ -7,17 +7,60 @@ use crate::flow::{
 
 const DT: f64 = 1.0 / 120.0;
 const HEIGHT: f64 = 8.0;
+const EDGE: f64 = 1.65;
+const EDGE_SHARE: f64 = 0.36;
 const WIDTH: f64 = 2.13125;
 const MIN_POOL: f64 = 0.34;
 const DIRECTIONS: [f64; 2] = [1.0, -1.0];
 const NECK_ROOT: f64 = 0.24;
 const NECK_SHARE: f64 = 0.38;
 const RECOIL_TIME: f64 = 0.62;
+const KICK_HOLD: f64 = 0.13;
 const PINCH_SETTLE: f64 = 0.105; // fraction of recoil spent finishing the attached pinch
 // The source-side lobe is reserved within the pool's existing wax budget.
 // neck_area remains the head's allotment; do not move the source reserve
 // through the departing parcel or change the long-running circulation.
 const SOURCE_NECK_SHARE: f64 = 0.18;
+
+#[derive(Clone, Copy, PartialEq)]
+struct HeightMap {
+    height: f64,
+    edge: f64,
+}
+
+impl HeightMap {
+    fn new(height: f64) -> Self {
+        Self {
+            height,
+            edge: (height * EDGE_SHARE).min(EDGE),
+        }
+    }
+
+    fn for_flight(height: f64) -> Option<Self> {
+        // Tiny canvases already scale the bodies down. Fade back to the old
+        // trajectory there instead of dividing by vanishing travel room.
+        let gain = ease(2.0, 3.0, height);
+        (gain > 0.0 && height < HEIGHT).then(|| Self::new(HEIGHT + (height - HEIGHT) * gain))
+    }
+
+    fn project(self, y: f64) -> f64 {
+        let Self { height, edge } = self;
+        match y {
+            y if y < EDGE => y * edge / EDGE,
+            y if y > HEIGHT - EDGE => height - (HEIGHT - y) * edge / EDGE,
+            y => edge + (y - EDGE) * (height - edge * 2.0) / (HEIGHT - EDGE * 2.0),
+        }
+    }
+
+    fn unproject(self, y: f64) -> f64 {
+        let Self { height, edge } = self;
+        match y {
+            y if y < edge => y * EDGE / edge,
+            y if y > height - edge => HEIGHT - (height - y) * EDGE / edge,
+            y => EDGE + (y - edge) * (HEIGHT - EDGE * 2.0) / (height - edge * 2.0),
+        }
+    }
+}
 
 // Characteristic radius of a pair, limited by the smaller side without a
 // hard minimum that would make changes on the larger side irrelevant.
@@ -84,11 +127,13 @@ struct Docking {
     y: f64,
     vy: f64,
     extents: [f64; 2],
+    start_progress: f64,
 }
 
 #[derive(Clone, Copy)]
 struct Split {
     source: Pool,
+    recoil_step: Option<f64>,
     head: [f64; 2],
     extents: [f64; 2],
     area: f64,
@@ -136,6 +181,53 @@ impl Parcel {
         y + sign * self.neck_reach * lift
     }
 
+    fn unpresent_y(self, end: usize, shown: f64) -> f64 {
+        // The monotone source lift is bounded by neck_reach. Outside
+        // that draw (including ordinary arrivals) the inverse is exact.
+        if self.presentation_y(end, shown) == shown {
+            return shown;
+        }
+        let other = shown - DIRECTIONS[end] * self.neck_reach;
+        let (mut lo, mut hi) = (shown.min(other), shown.max(other));
+        for _ in 0..32 {
+            let mid = (lo + hi) * 0.5;
+            if self.presentation_y(end, mid) < shown {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        (lo + hi) * 0.5
+    }
+
+    fn advance_free_y(&mut self, end: usize, flight: Option<HeightMap>, previous_kick: f64) {
+        let dy = self.vy * DT;
+        let release = PINCH_SETTLE + KICK_HOLD / RECOIL_TIME;
+        let Some(map) = flight.filter(|_| self.split.is_none() || self.recoil > release) else {
+            self.y += dy;
+            return;
+        };
+
+        let kick = DIRECTIONS[end] * self.snap_response()[0];
+        let start = self.presentation_y(end, self.y) + previous_kick;
+        let ordinary = self.presentation_y(end, self.y + dy) + kick;
+        let y = map.project(start);
+        // After the snap reaches full extension, ease from its displayed
+        // tangent to cruise. Recomputing that tangent every tick would
+        // inherit a speed jump when the head crosses the projection knee.
+        let step = if let Some(split) = &mut self.split {
+            let entry = *split.recoil_step.get_or_insert(map.project(ordinary) - y);
+            entry + (dy - entry) * ease(release, 1.0, self.recoil)
+        } else {
+            dy
+        };
+        // Fade the source lift back in as the ends regain their full
+        // size, meeting the authored path at nominal height.
+        let authored = ease(EDGE / EDGE_SHARE, HEIGHT, map.height);
+        let shown = y + step + (ordinary - start - step) * authored;
+        self.y = self.unpresent_y(end, map.unproject(shown) - kick);
+    }
+
     fn long_draw_goal(self) -> Option<f64> {
         let share = ease(0.87, 0.96, self.target);
         let ordinary = NECK_ROOT + 0.84 * self.draw_stretch();
@@ -159,7 +251,7 @@ impl Parcel {
         let impact = ease(0.0, 0.022, returned);
         let energy = split.area.sqrt() * impact * (-4.6 * t).exp() * (1.0 - ease(0.27, 0.51, t));
         [
-            0.25 * split.area.sqrt() * impact * (1.0 - ease(0.13, 0.51, t)),
+            0.25 * split.area.sqrt() * impact * (1.0 - ease(KICK_HOLD, 0.51, t)),
             0.33 * energy * (22.0 * t).sin(),
         ]
     }
@@ -266,6 +358,7 @@ struct Tank {
     side: f64,
     ejecta: Ejecta,
     pressed: [[bool; PARCELS]; PARCELS],
+    flight: Option<HeightMap>,
 }
 
 impl Default for Tank {
@@ -291,6 +384,7 @@ impl Default for Tank {
             side: -1.0,
             ejecta: Ejecta::default(),
             pressed: [[false; PARCELS]; PARCELS],
+            flight: None,
         }
     }
 }
@@ -309,6 +403,21 @@ fn ease(start: f64, end: f64, value: f64) -> f64 {
 }
 
 impl Tank {
+    fn set_flight(&mut self, flight: Option<HeightMap>) {
+        if self.flight != flight {
+            self.flight = flight;
+            for (slot, p) in self.parcel.iter_mut().enumerate() {
+                if p.phase == Phase::Dock {
+                    // Rebase only the remaining pull. The contact and wax
+                    // transfer keep their original progress and deadline.
+                    p.dock.start_progress = p.dock.progress;
+                    p.dock.y = p.presentation_y(slot % 2, p.y);
+                    p.dock.vy = p.vy;
+                }
+            }
+        }
+    }
+
     fn launch(&mut self, i: usize) {
         let [main, trailing] = [self.parcel[i], self.parcel[i + 2]];
         // At most one drawing neck per reservoir. The smaller bud can draw
@@ -520,6 +629,7 @@ impl Tank {
                         }
                         p.split = Some(Split {
                             source: *source,
+                            recoil_step: None,
                             head: [p.x, p.y],
                             extents: p.shown_extents(),
                             area: p.neck_area,
@@ -527,6 +637,7 @@ impl Tank {
                     }
                 }
                 Phase::Free => {
+                    let previous_kick = direction * p.snap_response()[0];
                     if p.neck_area > 0.0 {
                         let previous = p.neck_area;
                         let before = 1.0 - ease(PINCH_SETTLE, 1.0, p.recoil);
@@ -563,42 +674,54 @@ impl Tank {
                     let lane = if follower { 0.48 } else { 0.28 };
                     p.vx += ((p.side * lane - p.x) * 1.24 - 1.28 * p.vx) * DT;
                     p.x += p.vx * DT;
-                    p.y += p.vy * DT;
+                    p.advance_free_y(i, self.flight, previous_kick);
                     p.strain.step(0.11 * p.vy.abs());
                     // Catch the leading tip before contact. Wax is still owned
                     // by the parcel until it has stretched into the receiver.
                     let reach = 0.14 + 0.15 * p.area.min(1.0);
-                    let lip = self.pool[receiver].resting_lip();
+                    let lip = from_end(receiver, self.pool[receiver].resting_lip());
                     let extents = p.extents();
-                    if p.neck_area == 0.0
-                        && direction * (p.y - from_end(receiver, lip)) >= -extents[1] - reach
-                    {
+                    let gap = if let Some(map) = self.flight {
+                        map.project(p.presentation_y(i, p.y)) - map.project(lip)
+                    } else {
+                        p.y - lip
+                    };
+                    if p.neck_area == 0.0 && direction * gap >= -extents[1] - reach {
                         p.dock = Docking {
                             progress: 0.0,
                             duration: 1.65 + 1.36 * p.area.sqrt(),
                             area: p.area,
-                            y: p.y,
+                            y: p.presentation_y(i, p.y),
                             vy: p.vy,
                             extents,
+                            start_progress: 0.0,
                         };
                         p.phase = Phase::Dock;
                     }
                 }
                 Phase::Dock => {
                     let pool = &mut self.pool[receiver];
-                    let dock = &mut p.dock;
-                    let previous = dock.progress;
-                    dock.progress = (dock.progress + DT / dock.duration).min(1.0);
+                    let previous = p.dock.progress;
+                    p.dock.progress = (previous + DT / p.dock.duration).min(1.0);
+                    let dock = p.dock;
                     let u = dock.progress;
                     // Carry incoming velocity into a monotone cubic pull.
                     // Limit the tangent so even a fast drop cannot overshoot
                     // and travel away from the receiver at the end.
                     let goal = from_end(receiver, -0.34);
-                    let travel = goal - dock.y;
-                    let entry = (dock.vy * dock.duration / travel).clamp(0.0, 3.0);
-                    let y = dock.y + travel * (ease(0.0, 1.0, u) + entry * u * (1.0 - u).powi(2));
-                    p.vy = (y - p.y) / DT;
-                    p.y = y;
+                    let project = |y| self.flight.map_or(y, |map| map.project(y));
+                    let remaining = 1.0 - dock.start_progress;
+                    let t = (u - dock.start_progress) / remaining;
+                    let start = project(dock.y);
+                    let travel = project(goal) - start;
+                    let entry = if travel == 0.0 {
+                        0.0
+                    } else {
+                        (dock.vy * dock.duration * remaining / travel).clamp(0.0, 3.0)
+                    };
+                    let y = start + travel * (ease(0.0, 1.0, t) + entry * t * (1.0 - t).powi(2));
+                    p.vy = (y - project(p.presentation_y(i, p.y))) / DT;
+                    p.y = p.unpresent_y(i, self.flight.map_or(y, |map| map.unproject(y)));
                     let grip = ease(0.0, 0.27, u);
                     p.vx += (3.8 * grip * (pool.x - p.x) - (1.24 + grip * 3.4) * p.vx) * DT;
                     p.x += p.vx * DT;
@@ -712,12 +835,8 @@ impl Tank {
     fn shapes(self, width: f64, height: f64) -> WaxFrame {
         // Keep the profile's units independent of DPI. Shorter screens lose
         // travel room before they lose shape size; the two ends stay seated.
-        let edge = (height * 0.36).min(1.65);
-        let map_y = |y: f64| match y {
-            y if y < 1.65 => y * edge / 1.65,
-            y if y > HEIGHT - 1.65 => height - (HEIGHT - y) * edge / 1.65,
-            y => edge + (y - 1.65) * (height - edge * 2.0) / (HEIGHT - 3.30),
-        };
+        let projection = HeightMap::new(height);
+        let map_y = |y| projection.project(y);
         let map_x = |x: f64| x * (width / WIDTH).min(1.0);
         // Compact previews need enough liquid around a free bulb to show motion.
         // Above this small-window limit, object size is independent of the crop.
@@ -942,15 +1061,36 @@ pub struct WaxFrame {
 
 impl Timeline {
     pub fn sample(&mut self, seconds: f64, width: f64, height: f64) -> WaxFrame {
+        self.sample_with_flight(seconds, width, height, HeightMap::for_flight(height))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sample_nominal_pose(seconds: f64, width: f64, height: f64) -> WaxFrame {
+        Self::default().sample_with_flight(seconds, width, height, None)
+    }
+
+    fn sample_with_flight(
+        &mut self,
+        seconds: f64,
+        width: f64,
+        height: f64,
+        flight: Option<HeightMap>,
+    ) -> WaxFrame {
         let time = seconds.max(0.0) / DT;
         let tick = time.floor() as u64;
         if tick < self.tick {
             *self = Self::default();
         }
+        if self.tick == 0 {
+            self.tank.set_flight(flight);
+        }
         while self.tick < tick {
             self.tank.step();
             self.tick += 1;
         }
+        // A live resize keeps the current pose, owns only future steps, and
+        // never replays the session just to change its logical extent.
+        self.tank.set_flight(flight);
         let first = self.tank.shapes(width, height);
         let alpha = time.fract() as f32;
         if alpha < 1e-5 {
@@ -1001,6 +1141,8 @@ impl Timeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const COMPACT_HEIGHT: f64 = 1005.0 / 320.0;
 
     #[test]
     fn ordinary_contacts_shed_few_owned_drops_from_both_rims_and_open_wax() {
@@ -1152,6 +1294,86 @@ mod tests {
                 nose && pull && recoil && peak_flux > 0.30,
                 "end {receiver}: one-sided nose={nose}, pull={pull}, recoil={recoil}, flux={peak_flux}"
             );
+        }
+    }
+
+    #[test]
+    fn shorter_canvas_keeps_free_speed_and_finishes_the_return_earlier() {
+        let run = |end: usize, height| {
+            let sign = DIRECTIONS[end];
+            let receiver = 1 - end;
+            let mut timeline = Timeline::default();
+            for pool in &mut timeline.tank.pool {
+                pool.readiness = -10.0;
+            }
+            let area = 0.46;
+            timeline.tank.pool[end].area -= area;
+            timeline.tank.parcel[end] = Parcel {
+                phase: Phase::Free,
+                area,
+                y: from_end(end, 3.55),
+                vy: sign * 0.54,
+                heat: 0.65,
+                adhesion: 0.41,
+                ..Parcel::default()
+            };
+            let mut last_y = 0.0;
+            let mut start_y = 0.0;
+            let mut speed = 0.0;
+            let mut arrival = None;
+            let pool_area = timeline.tank.pool[receiver].area;
+            for tick in 0..16 * 120 {
+                let seconds = (f64::from(tick) + 1e-8) * DT;
+                let frame = timeline.sample(seconds, WIDTH, height);
+                let [_, y, _, ry] = frame.flows[2 + end].bounds.map(f64::from);
+                let y = sign * y;
+                let p = timeline.tank.parcel[end];
+                if tick == 0 {
+                    start_y = y;
+                } else if p.phase != Phase::Empty {
+                    assert!(
+                        (-1e-6..0.025).contains(&(y - last_y)),
+                        "height {height}, end {end}, {seconds:.3}s, {:?}: {last_y:.4} -> {y:.4}",
+                        p.phase
+                    );
+                }
+                if tick == 48 {
+                    assert_eq!(p.phase, Phase::Free);
+                    speed = (y - start_y) / (48.0 * DT);
+                }
+                if p.phase == Phase::Dock && arrival.is_none() {
+                    let [_, center, _, radius] = frame.flows[receiver].bounds.map(f64::from);
+                    let gap = sign * center - radius - y - ry;
+                    arrival = Some((seconds, gap, (y - last_y) / DT));
+                    assert_eq!(
+                        p.area, area,
+                        "the first docking frame starts draining early"
+                    );
+                }
+                if p.phase == Phase::Dock && p.dock.progress == DT / p.dock.duration {
+                    let (_, _, incoming) = arrival.unwrap();
+                    assert!(
+                        ((y - last_y) / DT - incoming).abs() < 0.04,
+                        "height {height}, end {end}: speed jump at docking"
+                    );
+                }
+                if p.phase == Phase::Empty {
+                    assert!((timeline.tank.pool[receiver].area - pool_area - area).abs() < 1e-9);
+                    return (speed, arrival.unwrap(), seconds);
+                }
+                last_y = y;
+            }
+            panic!("height {height}, end {end}: return did not finish");
+        };
+        for end in 0..2 {
+            let (tall_speed, (tall_dock, tall_gap, _), tall_finish) = run(end, HEIGHT);
+            let (short_speed, (short_dock, short_gap, _), short_finish) = run(end, COMPACT_HEIGHT);
+            eprintln!(
+                "end {end}: speed {tall_speed:.3} / {short_speed:.3}, dock {tall_dock:.2} / {short_dock:.2}s, finish {tall_finish:.2} / {short_finish:.2}s, gap {tall_gap:.3} / {short_gap:.3}"
+            );
+            assert!((short_speed / tall_speed - 1.0).abs() < 0.06);
+            assert!(short_dock + 1.0 < tall_dock && short_finish + 1.0 < tall_finish);
+            assert!((short_gap - tall_gap).abs() < 0.04 && short_gap > 0.1);
         }
     }
 
@@ -1583,16 +1805,186 @@ mod tests {
     }
 
     #[test]
-    fn incremental_and_direct_seek_match_after_resize_and_rewind() {
-        let mut live = Timeline::default();
-        for frame in 0..600 {
-            live.sample(f64::from(frame) / 30.0, 1.15, 4.3);
+    fn fixed_height_matches_direct_seek_and_rewind() {
+        for height in [0.025, 2.5, COMPACT_HEIGHT, 4.3, HEIGHT] {
+            let mut live = Timeline::default();
+            for frame in 0..600 {
+                live.sample(f64::from(frame) / 30.0, 1.15, height);
+            }
+            for time in [20.005, 0.0, 7.31, 86.7] {
+                assert_eq!(
+                    live.sample(time, WIDTH, height),
+                    Timeline::default().sample(time, WIDTH, height)
+                );
+            }
         }
-        for time in [20.005, 0.0, 7.31, 86.7] {
-            let mut direct = Timeline::default();
+    }
+
+    #[test]
+    fn compact_and_small_canvases_conserve_wax_and_complete_normal_returns() {
+        for height in [0.025, 2.5, COMPACT_HEIGHT, 4.3] {
+            let mut tank = Tank {
+                flight: HeightMap::for_flight(height),
+                ..Tank::default()
+            };
+            let total = tank.pool.iter().map(|p| p.area).sum::<f64>();
+            let mut returns = [0; PARCELS];
+            let map = HeightMap::new(height);
+            for _ in 0..120 * 240 {
+                let before = tank.parcel;
+                tank.step();
+                let wax = tank.pool.iter().map(|p| p.area).sum::<f64>()
+                    + tank.parcel.iter().map(|p| p.area).sum::<f64>()
+                    + tank.ejecta.0.iter().map(|p| p.area).sum::<f64>();
+                assert!((wax - total).abs() < 1e-8);
+                for (slot, (old, new)) in before.into_iter().zip(tank.parcel).enumerate() {
+                    assert!(new.y.is_finite() && new.vy.is_finite() && new.area >= 0.0);
+                    match (old.phase, new.phase) {
+                        (Phase::Empty, Phase::Bud)
+                        | (Phase::Bud, Phase::Free)
+                        | (Phase::Free, Phase::Dock) => {}
+                        (Phase::Dock, Phase::Empty) => returns[slot] += 1,
+                        (Phase::Dock, Phase::Dock) => {
+                            let end = slot % 2;
+                            let dy = map.project(new.presentation_y(end, new.y))
+                                - map.project(old.presentation_y(end, old.y));
+                            assert!(
+                                (-1e-8..0.025).contains(&(DIRECTIONS[end] * dy)),
+                                "{height}, slot {slot}: docking moved {dy}"
+                            );
+                        }
+                        (a, b) => assert_eq!(a, b, "height {height}, slot {slot}"),
+                    }
+                }
+            }
+            eprintln!("height {height}: completed returns {returns:?}");
+            assert!(returns.into_iter().all(|n| n >= 3));
+        }
+    }
+
+    #[test]
+    fn released_heads_cross_the_short_canvas_at_the_displayed_speed() {
+        for height in [1120.0 / 320.0, COMPACT_HEIGHT, 4.3] {
+            let mut live = Timeline::default();
+            let mut positions = [[0.0; 8]; PARCELS];
+            let mut lifted = [0; 2];
+            let mut knees = [0; 2];
+            let mut worst = (0.0, 0, 0, 0.0, 0.0);
+            let mut error = 0.0_f64;
+            for tick in 0..120 * 240 {
+                let before = live.tank.parcel;
+                let frame = live.sample((tick as f64 + 1e-8) * DT, WIDTH, height);
+                for (slot, p) in live.tank.parcel.into_iter().enumerate() {
+                    let end = slot % 2;
+                    let y = f64::from(frame.flows[2 + slot].bounds[1]) * 320.0;
+                    let history = &mut positions[slot];
+                    let old = before[slot];
+                    let after_snap = PINCH_SETTLE + (KICK_HOLD + 8.0 * DT) / RECOIL_TIME;
+                    if old.phase == Phase::Free && p.recoil >= after_snap {
+                        // Overlapping 30 Hz windows include every phase of the
+                        // solver tick, even if the next launch moves in time.
+                        let previous = history[4] - history[0];
+                        let current = y - history[4];
+                        let change = (current - previous).abs();
+                        if change > worst.0 {
+                            worst = (change, tick, slot, previous, current);
+                        }
+                        if old.neck_area == 0.0 {
+                            let shown = p.presentation_y(end, p.y);
+                            lifted[end] += usize::from((shown - p.y).abs() > 0.1);
+                            let prior = old.presentation_y(end, old.y);
+                            for knee in [EDGE, HEIGHT - EDGE] {
+                                knees[end] += usize::from((prior - knee) * (shown - knee) <= 0.0);
+                            }
+                            error = error.max((y - history[7] - p.vy * DT * 320.0).abs());
+                        }
+                    }
+                    history.rotate_left(1);
+                    history[7] = y;
+                }
+            }
+            eprintln!(
+                "{height}: lifted ticks {lifted:?}, crossings {knees:?}, largest 30 Hz change \
+                 (px, tick, slot, before, after) {worst:?}, cruise error {error}"
+            );
+            assert!(lifted.into_iter().all(|n| n > 0) && knees.into_iter().all(|n| n > 0));
+            assert!(worst.0 < 2.0 && error < 0.001);
+        }
+    }
+
+    #[test]
+    fn docking_resize_carries_the_incoming_speed_through_the_remaining_pull() {
+        for (from, to) in [(COMPACT_HEIGHT, HEIGHT), (HEIGHT, COMPACT_HEIGHT)] {
+            for (end, sign) in DIRECTIONS.into_iter().enumerate() {
+                let mut live = Timeline::default();
+                let time = |tick: usize| (tick as f64 + 1e-8) * DT;
+                let center =
+                    |frame: WaxFrame| sign * f64::from(frame.flows[2 + end].bounds[1]) * 320.0;
+                let mut last = 0.0;
+                let arrival = (1..30 * 120)
+                    .find(|&tick| {
+                        let y = center(live.sample(time(tick), WIDTH, from));
+                        if live.tank.parcel[end].phase == Phase::Dock {
+                            return true;
+                        }
+                        last = y;
+                        false
+                    })
+                    .unwrap();
+                let incoming = (center(live.sample(time(arrival), WIDTH, from)) - last) / DT;
+                for repeated in [false, true] {
+                    let mut pull = live.clone();
+                    let mut speed = incoming;
+                    let mut height = from;
+                    let mut peak = 0.0_f64;
+                    let mut change = 0.0_f64;
+                    for step in 0..4 * 120 {
+                        let now = time(arrival + step);
+                        if step == 0 || (repeated && step % 24 == 0) {
+                            height = if height == from { to } else { from };
+                            let pose = pull.tank.shapes(WIDTH, height);
+                            assert_eq!(pull.sample(now, WIDTH, height), pose);
+                        }
+                        let start = center(pull.sample(now, WIDTH, height));
+                        let next = center(pull.sample(time(arrival + step + 1), WIDTH, height));
+                        if pull.tank.parcel[end].phase == Phase::Empty {
+                            break;
+                        }
+                        let velocity = (next - start) / DT;
+                        assert!(velocity >= 0.0);
+                        peak = peak.max(velocity);
+                        change = change.max((velocity - speed).abs());
+                        speed = velocity;
+                    }
+                    eprintln!(
+                        "{from} to {to}, end {end}, dock {:.5}, repeated {repeated}, \
+                         peak {peak:.2} px/s, max tick change {change:.2} px/s",
+                        time(arrival)
+                    );
+                    assert_eq!(pull.tank.parcel[end].phase, Phase::Empty);
+                    assert!(peak < 700.0 && change < 8.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn live_resize_keeps_the_pose_at_the_resize_tick() {
+        for (from, to) in [(HEIGHT, COMPACT_HEIGHT), (COMPACT_HEIGHT, HEIGHT)] {
+            let mut live = Timeline::default();
+            let time = (8.0 * 120.0 + 1e-8) * DT;
+            live.sample(time, WIDTH, from);
+            let pose = live.tank.shapes(WIDTH, to);
+            let mut control = live.clone();
+            assert_eq!(live.sample(time, WIDTH, to), pose);
+            assert_ne!(
+                control.sample(time + 0.075, WIDTH, from),
+                live.sample(time + 0.075, WIDTH, from)
+            );
+            // A subsequent rewind, unlike a resize, starts from the seed.
             assert_eq!(
-                live.sample(time, WIDTH, HEIGHT),
-                direct.sample(time, WIDTH, HEIGHT)
+                live.sample(3.001, WIDTH, to),
+                Timeline::default().sample(3.001, WIDTH, to)
             );
         }
     }

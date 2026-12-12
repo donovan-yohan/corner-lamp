@@ -578,6 +578,26 @@ fn only_draw(frame: &mut Uniforms, end: usize) {
     }
 }
 
+fn historical_wax_pose(canvas: Canvas, time: f64, glow: f32) -> Uniforms {
+    let mut frame = Uniforms::new(
+        canvas,
+        time,
+        colors(PRESETS[0].colors),
+        DEFAULT_INTENSITY,
+        glow,
+    );
+    // These contour witnesses reference the same authored events at every
+    // size. A shorter flight can move a later release to a different time.
+    let wax = crate::wax::Timeline::sample_nominal_pose(
+        time,
+        f64::from(frame.optics[1]),
+        f64::from(frame.optics[2]),
+    );
+    frame.currents = wax.flows;
+    frame.head_strain = wax.head_strain;
+    frame
+}
+
 #[test]
 fn the_late_crown_draw_gets_thinner_before_it_breaks() {
     let gpu = Gpu::new(&Gpu::adapter(&instance(), None).unwrap()).unwrap();
@@ -586,13 +606,7 @@ fn the_late_crown_draw_gets_thinner_before_it_breaks() {
     let mut readback = Readback::new(&gpu.device, size);
     let canvas = Canvas::new(size, size.map(|value| value as f32));
     let [early, late, released] = [45.70, 47.06, 47.21].map(|time| {
-        let mut scene = Uniforms::new(
-            canvas,
-            time,
-            colors(PRESETS[0].colors),
-            DEFAULT_INTENSITY,
-            0.0,
-        );
+        let mut scene = historical_wax_pose(canvas, time, 0.0);
         only_draw(&mut scene, 1);
         let rgb = pixels(&gpu, &base, &mut readback, &scene);
         // Both bodies are on either side of this ruler throughout the draw.
@@ -617,13 +631,7 @@ fn a_large_draw_starts_broad_and_stretches_before_pinching() {
     let canvas = Canvas::new(size, size.map(|value| value as f32));
     let w = size[0] as usize;
     let samples = [43.93, 44.30, 45.80, 47.06, 47.20].map(|time| {
-        let mut frame = Uniforms::new(
-            canvas,
-            time,
-            colors(PRESETS[0].colors),
-            DEFAULT_INTENSITY,
-            0.0,
-        );
+        let mut frame = historical_wax_pose(canvas, time, 0.0);
         only_draw(&mut frame, 1);
         let [x, y, _, _] = frame.currents[3].bounds;
         let seed =
@@ -809,13 +817,7 @@ fn both_ends_pull_their_own_half_back_after_the_neck_splits() {
     let [w, h] = size.map(|n| n as usize);
     for (end, times) in [(1, [47.1167, 47.24, 47.51]), (0, [4.49, 4.60, 4.86])] {
         let samples = times.map(|time| {
-            let mut frame = Uniforms::new(
-                canvas,
-                time,
-                colors(PRESETS[0].colors),
-                DEFAULT_INTENSITY,
-                0.0,
-            );
+            let mut frame = historical_wax_pose(canvas, time, 0.0);
             only_draw(&mut frame, end);
             let [x, y, _, _] = frame.currents[2 + end].bounds;
             let seed = (h as f32 - 320.0 * y) as usize * w + (w as f32 * 0.5 + 320.0 * x) as usize;
@@ -870,13 +872,7 @@ fn fractional_snap_frames_keep_the_source_taper_until_the_cut() {
     let mut readback = Readback::new(&gpu.device, size);
     for (end, near) in [(0, 4.45), (1, 47.11)] {
         let frame = |tick: f64, glow| {
-            let mut scene = Uniforms::new(
-                canvas,
-                tick * (1.0 / 120.0),
-                colors(PRESETS[0].colors),
-                DEFAULT_INTENSITY,
-                glow,
-            );
+            let mut scene = historical_wax_pose(canvas, tick * (1.0 / 120.0), glow);
             only_draw(&mut scene, end);
             scene
         };
@@ -941,13 +937,7 @@ fn the_recoiling_neck_does_not_paint_a_sideways_spike() {
     let canvas = Canvas::new(size, size.map(|value| value as f32));
     let mut active_recoil = false;
     for time in [47.115, 47.15, 47.185, 47.23] {
-        let mut scene = Uniforms::new(
-            canvas,
-            time,
-            colors(PRESETS[0].colors),
-            DEFAULT_INTENSITY,
-            0.0,
-        );
+        let mut scene = historical_wax_pose(canvas, time, 0.0);
         scene.bubbles.fill([-4.0, -4.0, 0.01, 0.0]);
         let tail = scene.currents[TETHER_START + 1];
         active_recoil |= tail.bounds[2] > 0.0 && tail.contour[1].abs() > 1.0;
@@ -1303,14 +1293,7 @@ fn the_same_wax_body_keeps_its_rendered_size_on_resize() {
             ([341, 1280], [682.0, 2560.0], 2),
         ] {
             let mut frame = clear_canvas(Canvas::new(raster, logical), 10.0);
-            let own = Uniforms::new(
-                Canvas::new(raster, logical),
-                10.0,
-                frame.colors,
-                DEFAULT_INTENSITY,
-                0.0,
-            )
-            .currents[slot];
+            let own = historical_wax_pose(Canvas::new(raster, logical), 10.0, 0.0).currents[slot];
             assert!(own.bounds[2] > 0.0);
             frame.currents[slot] = own;
             // Fit the full asymmetric contour, not its centerline, into every ruler viewport.

@@ -1145,6 +1145,105 @@ mod tests {
     const COMPACT_HEIGHT: f64 = 1005.0 / 320.0;
 
     #[test]
+    fn a_pixel_of_height_does_not_skip_part_of_the_first_flight() {
+        for pixels in [640.0, 800.0, 960.0] {
+            let arrivals = [pixels - 1.0, pixels, pixels + 1.0].map(|height| {
+                let mut live = Timeline::default();
+                let mut first = [0_i32; 2];
+                for tick in 1..25 * 120 {
+                    live.sample((tick as f64 + 1e-8) * DT, WIDTH, height / 320.0);
+                    for (end, arrival) in first.iter_mut().enumerate() {
+                        if *arrival == 0 && live.tank.parcel[end].phase == Phase::Dock {
+                            *arrival = tick;
+                        }
+                    }
+                }
+                assert!(!first.contains(&0));
+                first
+            });
+            for end in 0..2 {
+                assert!(
+                    arrivals
+                        .iter()
+                        .all(|pair| (pair[end] - arrivals[1][end]).abs() <= 4),
+                    "{pixels}: {arrivals:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn small_window_cruise_does_not_step_at_the_rim() {
+        let height = 800.0 / 320.0;
+        for (end, sign) in DIRECTIONS.into_iter().enumerate() {
+            let speed = |height, distance| {
+                let map = HeightMap::new(height);
+                let mut p = Parcel {
+                    phase: Phase::Free,
+                    y: from_end(end, distance),
+                    vy: 0.5 * sign,
+                    ..Parcel::default()
+                };
+                let before = map.project(p.y);
+                p.advance_free_y(end, HeightMap::for_flight(height), 0.0);
+                sign * (map.project(p.y) - before) / DT
+            };
+            let middle = speed(height, 6.30);
+            let rim = speed(height, 6.40);
+            assert!((middle - rim).abs() < 1e-6, "{middle} vs {rim}");
+            assert!(middle > 0.5 * height / HEIGHT && middle < 0.5);
+            // The partial fade still rounds the corner over many ticks.
+            let fading = 720.0 / 320.0;
+            let knee = HEIGHT - EDGE;
+            let change = speed(fading, knee) - speed(fading, knee - 0.5 * DT);
+            assert!(change.abs() < 0.01, "change at knee: {change}");
+        }
+    }
+
+    #[test]
+    fn small_window_resize_preserves_docking_speed_and_deadline() {
+        let small = 800.0 / 320.0;
+        for (from, to) in [
+            (COMPACT_HEIGHT, small),
+            (small, COMPACT_HEIGHT),
+            (small, 1.0),
+        ] {
+            for (end, sign) in DIRECTIONS.into_iter().enumerate() {
+                let mut tank = Tank {
+                    flight: HeightMap::for_flight(from),
+                    ..Tank::default()
+                };
+                let mut p = Parcel {
+                    phase: Phase::Free,
+                    area: 0.46,
+                    y: from_end(end, 6.95),
+                    vy: 0.5 * sign,
+                    ..Parcel::default()
+                };
+                p.dock = Docking {
+                    area: p.area,
+                    progress: 0.2,
+                    duration: 2.5,
+                    y: p.y,
+                    vy: p.vy,
+                    extents: p.extents(),
+                    ..Docking::default()
+                };
+                p.phase = Phase::Dock;
+                tank.parcel[end] = p;
+                tank.set_flight(HeightMap::for_flight(to));
+                let center = |t: Tank| f64::from(t.shapes(WIDTH, to).flows[2 + end].bounds[1]);
+                let before = center(tank);
+                tank.step();
+                let speed = sign * (center(tank) - before) / DT;
+                assert!((speed - 0.5).abs() < 0.02, "{from} -> {to}: {speed}");
+                assert_eq!(tank.parcel[end].dock.progress, 0.2 + DT / 2.5);
+                assert_eq!(tank.parcel[end].dock.duration, 2.5);
+            }
+        }
+    }
+
+    #[test]
     fn ordinary_contacts_shed_few_owned_drops_from_both_rims_and_open_wax() {
         let mut tank = Tank::default();
         let mut spawned = [[0; 3]; 2]; // release, dock, free-body contact
@@ -1914,7 +2013,17 @@ mod tests {
 
     #[test]
     fn docking_resize_carries_the_incoming_speed_through_the_remaining_pull() {
-        for (from, to) in [(COMPACT_HEIGHT, HEIGHT), (HEIGHT, COMPACT_HEIGHT)] {
+        let small = 800.0 / 320.0;
+        for (from, to) in [
+            (COMPACT_HEIGHT, HEIGHT),
+            (HEIGHT, COMPACT_HEIGHT),
+            (COMPACT_HEIGHT, small),
+            (small, COMPACT_HEIGHT),
+            (2.0, small),
+            (small, 2.0),
+            (2.0, 641.0 / 320.0),
+            (641.0 / 320.0, 2.0),
+        ] {
             for (end, sign) in DIRECTIONS.into_iter().enumerate() {
                 let mut live = Timeline::default();
                 let time = |tick: usize| (tick as f64 + 1e-8) * DT;
@@ -1932,6 +2041,13 @@ mod tests {
                     })
                     .unwrap();
                 let incoming = (center(live.sample(time(arrival), WIDTH, from)) - last) / DT;
+                let mut control = live.clone();
+                let finish = (1..4 * 120)
+                    .find(|step| {
+                        control.sample(time(arrival + step), WIDTH, from);
+                        control.tank.parcel[end].phase == Phase::Empty
+                    })
+                    .unwrap();
                 for repeated in [false, true] {
                     let mut pull = live.clone();
                     let mut speed = incoming;
@@ -1948,6 +2064,7 @@ mod tests {
                         let start = center(pull.sample(now, WIDTH, height));
                         let next = center(pull.sample(time(arrival + step + 1), WIDTH, height));
                         if pull.tank.parcel[end].phase == Phase::Empty {
+                            assert_eq!(step + 1, finish);
                             break;
                         }
                         let velocity = (next - start) / DT;

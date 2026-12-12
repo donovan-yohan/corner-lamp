@@ -2,7 +2,7 @@
 
 A digital lava lamp for Windows and macOS. Built for tall displays, with flowing wax, adjustable glow, and colors that can follow the sun.
 
-<img src="docs/media/sunset-motion.webp?v=38de5cad" width="400" alt="Animated Sunset lamp: pink wax descends, merges into the lower pool, and sinks below the surface">
+<img src="docs/media/sunset-absorption.webp" width="400" alt="Animated Sunset lamp: pink wax descends, merges into the lower pool, and sinks below the surface">
 
 [Watch Sunset, Night, and Day side by side (10-second MP4)](docs/demo.mp4)
 

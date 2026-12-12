@@ -4,7 +4,7 @@ A digital lava lamp for Windows and macOS. Built for tall displays, with flowing
 
 <img src="docs/media/sunset-motion.webp" width="400" alt="Animated Sunset lamp: pink wax stretches, pinches free, and rises above the gold reservoir">
 
-[Watch the product demo (MP4)](docs/demo.mp4)
+[Watch Sunset, Night, and Day side by side (10-second MP4)](docs/demo.mp4)
 
 ## Colorways
 

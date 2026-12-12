@@ -1,6 +1,6 @@
 # Corner Lamp
 
-A digital lava lamp for Windows and macOS. Built for tall displays, with flowing wax, adjustable glow, and colors that can follow the sun.
+Corner Lamp turns a tall display into a lava lamp on Windows or macOS. Pick a palette, adjust the glow, or let the colors shift from sunrise to night.
 
 <img src="docs/media/sunset-absorption.webp" width="400" alt="Animated Sunset lamp: pink wax descends, merges into the lower pool, and sinks below the surface">
 
@@ -24,4 +24,12 @@ cargo run --locked --release
 
 Open settings with `Ctrl+,` on Windows or `Cmd+,` on macOS. On Windows, you can also open **Preferences…** from the tray. Press `F11` to toggle fullscreen.
 
-Choose a palette or turn on **Follow the sun** for sunrise, day, sunset, and night looks. Use **Running**, **Paused**, or **Off** to control playback. The optional **Desktop Ambient** feed shares the lamp’s colors with Desktop Ambient.
+Choose **Manual** to keep one palette or **Follow the sun** to cycle through sunrise, day, sunset, and night. Use **Running**, **Paused**, or **Off** to control playback.
+
+## Match your PC lights to the lamp
+
+On Windows, [Desktop Ambilight](https://github.com/donovan-yohan/desktop-ambilight) can send the lamp’s colors to OpenRGB without capturing the rest of your desktop.
+
+1. In Corner Lamp settings, under **Desktop Ambient**, enable **Publish lamp colors**.
+2. In Desktop Ambilight, select **Corner Lamp (app only)** as the source.
+3. Check the preview, map your lights, and click **Start lights**.
